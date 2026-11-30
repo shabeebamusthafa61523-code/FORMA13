@@ -53,7 +53,14 @@ const CashBookTab = () => {
   const [entryTypeFilter, setEntryTypeFilter] = useState(''); // '' (All), 'INCOME', 'EXPENSE', 'PURCHASE'
   const [filterType, setFilterType] = useState('');
   const [filterCategory, setFilterCategory] = useState('');
-  const [filterMode, setFilterMode] = useState('');
+  const [filterMode, setFilterMode] = useState(() => {
+    try {
+      const p = new URLSearchParams(window.location.search).get('mode');
+      return p || '';
+    } catch (e) {
+      return '';
+    }
+  });
   const [sortBy, setSortBy] = useState('date-desc');
   const [startDate, setStartDate] = useState('');
   const [endDate, setEndDate] = useState('');
@@ -202,6 +209,15 @@ const CashBookTab = () => {
       setLoading(false);
     }
   };
+
+  useEffect(() => {
+    try {
+      const p = new URLSearchParams(window.location.search).get('mode');
+      if (p && p !== filterMode) {
+        setFilterMode(p);
+      }
+    } catch (e) {}
+  }, [window.location.search]);
 
   useEffect(() => {
     fetchCashBook();

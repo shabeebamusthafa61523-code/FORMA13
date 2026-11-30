@@ -39,7 +39,8 @@ import {
   ArrowRight,
   Sparkles,
   Receipt,
-  PackageCheck
+  PackageCheck,
+  Landmark
 } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 import { AiAnalyzeModal } from '../components/AiAnalyzeModal';
@@ -86,7 +87,8 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
     supplierCredit: { amount: 0, formatted: '₹0', subtext: 'Vendor Dues Payable' },
     partnerShare: { totalProfit: 0, sharePerPartner: 0, balancePerPartner: 0, totalRemainingBalance: 0, formatted: '₹0', subtext: 'Total Remaining Profit After Drawings' },
     drawings: { amount: 0, count: 0, formatted: '₹0', subtext: 'Owner Profit Withdrawals' },
-    liquidPosition: { amount: 0, formatted: '₹0', subtext: 'True Liquid Position' }
+    liquidPosition: { amount: 0, count: 0, formatted: '₹0', subtext: 'Cash in Hand Balance' },
+    upiBankAmount: { amount: 0, formatted: '₹0', subtext: 'UPI & Bank Transfer Balance' }
   });
   const [partnerShareSummary, setPartnerShareSummary] = useState(null);
   const [totalReportSummary, setTotalReportSummary] = useState(null);
@@ -186,7 +188,7 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
         const [
           taskRes, userRes, summaryRes, clientsRes,
           capRes, incRes, expRes, catRes, salRes, cbRes, fabRes,
-          totalReportRes, partnerShareRes
+          totalReportRes, partnerShareRes, cbUpiRes, cbCashRes
         ] = await Promise.all([
           fetchSafe(`${API_BASE}/tasks/all`),
           fetchSafe(`${API_BASE}/v1/users`),
@@ -200,7 +202,9 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
           fetchSafe(`${API_BASE}/v1/accounts/cash-book`),
           fetchSafe(`${API_BASE}/v1/fabrication/jobs`),
           fetchSafe(`${API_BASE}/v1/accounts/reports/total`),
-          fetchSafe(`${API_BASE}/v1/accounts/partner-share`)
+          fetchSafe(`${API_BASE}/v1/accounts/partner-share`),
+          fetchSafe(`${API_BASE}/v1/accounts/cash-book?paymentMode=UPI_BANK`),
+          fetchSafe(`${API_BASE}/v1/accounts/cash-book?paymentMode=Cash`)
         ]);
 
         // TASKS
@@ -473,13 +477,89 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
         const totalLedgerCount = rawIncomes.length + rawExpenses.length + rawSalaries.length;
         const netLedgerBalance = totalIncomeVal - totalAllMovement;
 
-        // 13. LIQUID POSITION & CLOSING CASH
-        const closingBalVal = totalReportData?.closingBalance !== undefined
-          ? totalReportData.closingBalance
-          : (netProfitVal - totalOwnerDrawingsVal);
-        const trueNetPositionVal = totalReportData?.trueNetPosition !== undefined
-          ? totalReportData.trueNetPosition
-          : (closingBalVal - supplierCreditVal);
+        // 13. LIQUID POSITION (PHYSICAL CASH IN HAND / CASH BALANCE)
+        let cashInflow = 0;
+        let cashOutflow = 0;
+        let cashClosing = 0;
+        let cashCount = 0;
+
+        if (cbCashRes && cbCashRes.ok) {
+          const cashData = await cbCashRes.json().catch(() => null);
+          if (cashData && cashData.success && cashData.summary) {
+            const s = cashData.summary;
+            cashInflow = s.totalIncome || 0;
+            cashOutflow = s.totalExpense || 0;
+            cashClosing = s.closingBalance !== undefined ? s.closingBalance : (s.netBalance || (cashInflow - cashOutflow));
+            cashCount = s.totalEntries || (Array.isArray(cashData.data) ? cashData.data.length : 0);
+          }
+        }
+
+        if (cashInflow === 0 && cashOutflow === 0 && Array.isArray(rawCashBook?.data)) {
+          const isCashMode = (m) => {
+            const str = String(m || '').toLowerCase().trim();
+            return str === 'cash' || str === '' || (!str.includes('upi') && !str.includes('bank') && !str.includes('online') && !str.includes('cheque') && !str.includes('transfer') && !str.includes('card') && !str.includes('credit'));
+          };
+          rawCashBook.data.forEach(entry => {
+            const mode = entry.paymentMode || entry.paymentMethod || '';
+            if (isCashMode(mode)) {
+              const amt = Number(entry.amount || 0);
+              if (entry.entryType === 'INCOME') {
+                cashInflow += amt;
+                cashCount++;
+              } else if (entry.entryType === 'EXPENSE') {
+                if (!/credit/i.test(mode) && entry.status !== 'PENDING') {
+                  cashOutflow += amt;
+                  cashCount++;
+                }
+              }
+            }
+          });
+          cashClosing = cashInflow - cashOutflow;
+        }
+
+        const cashFormatted = (cashClosing < 0 ? '-' : '') + formatINR(Math.abs(cashClosing));
+
+        // 14. UPI / BANK AMOUNT & BALANCE
+        let upiBankInflow = 0;
+        let upiBankOutflow = 0;
+        let upiBankClosing = 0;
+        let upiBankCount = 0;
+
+        if (cbUpiRes && cbUpiRes.ok) {
+          const upiData = await cbUpiRes.json().catch(() => null);
+          if (upiData && upiData.success && upiData.summary) {
+            const s = upiData.summary;
+            upiBankInflow = s.totalIncome || 0;
+            upiBankOutflow = s.totalExpense || 0;
+            upiBankClosing = s.closingBalance !== undefined ? s.closingBalance : (s.netBalance || (upiBankInflow - upiBankOutflow));
+            upiBankCount = s.totalEntries || (Array.isArray(upiData.data) ? upiData.data.length : 0);
+          }
+        }
+
+        if (upiBankInflow === 0 && upiBankOutflow === 0 && Array.isArray(rawCashBook?.data)) {
+          const isUpiBank = (m) => {
+            const str = String(m || '').toLowerCase();
+            return str.includes('upi') || str.includes('bank') || str.includes('online') || str.includes('transfer') || str.includes('card') || str.includes('cheque');
+          };
+          rawCashBook.data.forEach(entry => {
+            const mode = entry.paymentMode || entry.paymentMethod || '';
+            if (isUpiBank(mode)) {
+              const amt = Number(entry.amount || 0);
+              if (entry.entryType === 'INCOME') {
+                upiBankInflow += amt;
+                upiBankCount++;
+              } else if (entry.entryType === 'EXPENSE') {
+                if (!/credit/i.test(mode) && entry.status !== 'PENDING') {
+                  upiBankOutflow += amt;
+                  upiBankCount++;
+                }
+              }
+            }
+          });
+          upiBankClosing = upiBankInflow - upiBankOutflow;
+        }
+
+        const upiBankFormatted = (upiBankClosing < 0 ? '-' : '') + formatINR(Math.abs(upiBankClosing));
 
         setFinancialMetrics({
           capital: {
@@ -574,9 +654,20 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
             subtext: `Owner 1: ${formatINR(partnerShareData?.owner1?.totalWithdrawn ?? (totalOwnerDrawingsVal / 2))} • Owner 2: ${formatINR(partnerShareData?.owner2?.totalWithdrawn ?? (totalOwnerDrawingsVal / 2))}`
           },
           liquidPosition: {
-            amount: trueNetPositionVal,
-            formatted: (trueNetPositionVal < 0 ? '-' : '') + formatINR(Math.abs(trueNetPositionVal)),
-            subtext: `Surplus less Vendor Dues`
+            amount: cashClosing,
+            inflow: cashInflow,
+            outflow: cashOutflow,
+            count: cashCount,
+            formatted: cashFormatted,
+            subtext: `Inflow ${formatINR(cashInflow)} • Outflow ${formatINR(cashOutflow)}`
+          },
+          upiBankAmount: {
+            amount: upiBankClosing,
+            inflow: upiBankInflow,
+            outflow: upiBankOutflow,
+            count: upiBankCount,
+            formatted: upiBankFormatted,
+            subtext: `Inflow ${formatINR(upiBankInflow)} • Outflow ${formatINR(upiBankOutflow)}`
           }
         });
 
@@ -1720,15 +1811,26 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
           />
 
 
-          {/* 12. LIQUID POSITION */}
+          {/* 12. LIQUID POSITION (CASH IN HAND) */}
           <StatCard
             label="Liquid Position"
-            badge="Net Cash"
-            value={financialMetrics.liquidPosition?.formatted || "-₹71,351"}
+            badge={`${financialMetrics.liquidPosition?.count || 0} Cash`}
+            value={financialMetrics.liquidPosition?.formatted || "₹0"}
             icon={Coins}
             color={financialMetrics.liquidPosition?.amount >= 0 ? "text-teal-600 dark:text-teal-400" : "text-amber-600 dark:text-amber-400"}
-            subtext={financialMetrics.liquidPosition?.subtext || "Closing Cash less Vendor Dues"}
-            onClick={() => navigate('/accounts/reports')}
+            subtext={financialMetrics.liquidPosition?.subtext || "Physical Cash in Hand"}
+            onClick={() => navigate('/accounts/cash-book?mode=Cash')}
+          />
+
+          {/* 12B. UPI/BANK AMOUNT */}
+          <StatCard
+            label="UPI/Bank Amount"
+            badge={`${financialMetrics.upiBankAmount?.count || 0} Online`}
+            value={financialMetrics.upiBankAmount?.formatted || "₹0"}
+            icon={Landmark}
+            color={financialMetrics.upiBankAmount?.amount >= 0 ? "text-indigo-600 dark:text-indigo-400" : "text-rose-600 dark:text-rose-400"}
+            subtext={financialMetrics.upiBankAmount?.subtext || "UPI & Bank Balance"}
+            onClick={() => navigate('/accounts/cash-book?mode=UPI_BANK')}
           />
 
           {/* 13. CAPITAL */}

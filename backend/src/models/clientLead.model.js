@@ -103,6 +103,48 @@ const clientLeadSchema = new mongoose.Schema({
   },
   lostReason: {
     type: String
+  },
+  quotation: {
+    quotationNo: { type: String, trim: true },
+    date: { type: Date },
+    scope: { type: String, trim: true },
+    items: [{
+      description: { type: String, trim: true },
+      material: { type: String, default: '', trim: true },
+      quantity: { type: Number, default: 1 },
+      unit: { type: String, default: 'Sq.Ft' },
+      unitPrice: { type: Number, default: 0 },
+      rate: { type: Number, default: 0 },
+      amount: { type: Number, default: 0 },
+      width: { type: Number, default: 0 },
+      height: { type: Number, default: 0 },
+      notes: { type: String, default: '', trim: true },
+      subItems: [{
+        title: { type: String, required: true, trim: true },
+        quantity: { type: Number, default: 1 },
+        unit: { type: String, default: 'Nos', trim: true },
+        unitPrice: { type: Number, default: 0 },
+        price: { type: Number, default: 0 },
+        notes: { type: String, default: '', trim: true }
+      }]
+    }],
+    grossTotal: { type: Number, default: 0 },
+    discount: {
+      type: { type: String, enum: ['percentage', 'fixed'], default: 'fixed' },
+      value: { type: Number, default: 0 }
+    },
+    discountAmount: { type: Number, default: 0 },
+    netTotal: { type: Number, default: 0 },
+    advanceRequired: { type: Number, default: 0 },
+    balanceDue: { type: Number, default: 0 },
+    terms: [{
+      id: String,
+      text: String,
+      enabled: Boolean,
+      order: Number
+    }],
+    sentAt: { type: Date },
+    sentVia: { type: String, default: '' }
   }
 }, {
   timestamps: true,

@@ -14,6 +14,7 @@ import { formatApiError } from '../utils/errorUtils';
 import ConfirmModal from '../components/ConfirmModal';
 import TopScrollbar from '../components/TopScrollbar';
 import Pagination from '../components/Pagination';
+import LeadQuotationModal from '../components/clients/LeadQuotationModal';
 import * as XLSX from 'xlsx';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
@@ -251,6 +252,7 @@ export default function ClientLeads() {
   const [isViewOpen, setIsViewOpen] = useState(false);
   const [isFollowUpOpen, setIsFollowUpOpen] = useState(false);
   const [isImportOpen, setIsImportOpen] = useState(false);
+  const [quotationModalLead, setQuotationModalLead] = useState(null);
   const [selectedLead, setSelectedLead] = useState(null);
   const [selectedLeadDetails, setSelectedLeadDetails] = useState(null);
   const [detailsLoading, setDetailsLoading] = useState(false);
@@ -1186,10 +1188,17 @@ export default function ClientLeads() {
                   <div className="flex items-center gap-1">
                     <button
                       onClick={() => { setSelectedLead(lead); fetchLeadDetails(lead.id || lead._id); setIsViewOpen(true); }}
-                      className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition"
+                      className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-slate-100 dark:hover:bg-slate-800 rounded-lg transition cursor-pointer"
                       title="View Details"
                     >
                       <Eye size={15} />
+                    </button>
+                    <button
+                      onClick={() => setQuotationModalLead(lead)}
+                      className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-lg transition cursor-pointer"
+                      title="Create & Send Quotation"
+                    >
+                      <FileText size={15} />
                     </button>
                     {canEditLead && (
                       <>
@@ -1332,6 +1341,13 @@ export default function ClientLeads() {
                             title="View details"
                           >
                             <Eye size={15} />
+                          </button>
+                          <button
+                            onClick={() => setQuotationModalLead(lead)}
+                            className="p-1.5 text-slate-400 hover:text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 rounded-xl transition cursor-pointer"
+                            title="Create & Send Quotation"
+                          >
+                            <FileText size={15} />
                           </button>
                           {canEditLead && (
                             <button
@@ -1582,7 +1598,7 @@ export default function ClientLeads() {
                   <option value="New">New</option>
                   <option value="Contacted">Contacted</option>
                   <option value="Quotation Sent">Quotation Sent</option>
-                  <option value="Confirmed">Confirmed (Adds to Clients)</option>
+                  <option value="Confirmed">Confirmed (Adds to Clients & Workspace)</option>
                   <option value="Lost">Lost</option>
                 </select>
               </div>
@@ -1667,6 +1683,12 @@ export default function ClientLeads() {
                     <span className="px-3 py-1 text-xs font-bold rounded-lg border shadow-sm" style={getStatusStyle(selectedLeadDetails.status)}>
                       Status: {selectedLeadDetails.status || 'New'}
                     </span>
+                    {(['confirm', 'confirmed', 'converted'].includes(String(selectedLeadDetails.status || '').toLowerCase()) || selectedLeadDetails.convertedToClient) && (
+                      <span className="px-2.5 py-1 text-xs font-bold rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
+                        <CheckCircle2 size={12} className="text-emerald-600 dark:text-emerald-400" />
+                        In Clients & Workspace
+                      </span>
+                    )}
                     {selectedLeadDetails.priority && (
                       <span className={`px-2.5 py-1 text-xs font-bold rounded-lg ${PRIORITY_META[selectedLeadDetails.priority]?.color || 'bg-slate-100 text-slate-700'}`}>
                         Priority: {selectedLeadDetails.priority}
@@ -1790,6 +1812,54 @@ export default function ClientLeads() {
                   </div>
                 )}
 
+                {/* Quotation Details if present */}
+                {selectedLeadDetails.quotation && (
+                  <div className="p-3.5 bg-indigo-50/60 dark:bg-indigo-950/30 border border-indigo-100 dark:border-indigo-900/40 rounded-2xl space-y-2">
+                    <div className="flex items-center justify-between">
+                      <span className="text-[11px] font-bold uppercase tracking-wider text-indigo-700 dark:text-indigo-400 flex items-center gap-1.5">
+                        <FileText size={13} /> Quotation Details ({selectedLeadDetails.quotation.quotationNo || 'Quotation'})
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const leadToQuote = selectedLeadDetails || selectedLead;
+                          setIsViewOpen(false);
+                          setQuotationModalLead(leadToQuote);
+                        }}
+                        className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                      >
+                        View / Edit Quotation
+                      </button>
+                    </div>
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                      <div>
+                        <span className="text-[10px] text-slate-400 block">Total Quoted</span>
+                        <strong className="font-mono text-slate-900 dark:text-white">
+                          ₹{(selectedLeadDetails.quotation.netTotal || 0).toLocaleString('en-IN')}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-slate-400 block">Advance (50%)</span>
+                        <strong className="font-mono text-emerald-600">
+                          ₹{(selectedLeadDetails.quotation.advanceRequired || 0).toLocaleString('en-IN')}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-slate-400 block">Balance Due</span>
+                        <strong className="font-mono text-amber-600">
+                          ₹{(selectedLeadDetails.quotation.balanceDue || 0).toLocaleString('en-IN')}
+                        </strong>
+                      </div>
+                      <div>
+                        <span className="text-[10px] text-slate-400 block">Status</span>
+                        <strong className="text-indigo-600 font-semibold">
+                          {selectedLeadDetails.quotation.sentVia ? `Sent via ${selectedLeadDetails.quotation.sentVia}` : 'Saved Draft'}
+                        </strong>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 {/* Section 5: Remarks */}
                 {selectedLeadDetails.remarks && (
                   <div className="p-3.5 bg-slate-50 dark:bg-slate-800/40 rounded-2xl">
@@ -1827,6 +1897,32 @@ export default function ClientLeads() {
                     className="px-3.5 py-2 bg-indigo-50 dark:bg-indigo-950/30 text-indigo-600 dark:text-indigo-400 rounded-xl text-xs font-bold hover:bg-indigo-100 flex items-center gap-1.5 cursor-pointer"
                   >
                     <Edit3 size={14} /> Edit Lead
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const leadToQuote = selectedLeadDetails || selectedLead;
+                    setIsViewOpen(false);
+                    setQuotationModalLead(leadToQuote);
+                  }}
+                  className="px-3.5 py-2 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-600 dark:text-emerald-400 rounded-xl text-xs font-bold hover:bg-emerald-100 flex items-center gap-1.5 cursor-pointer"
+                >
+                  <FileText size={14} /> Send Quotation
+                </button>
+                {!['confirm', 'confirmed', 'converted'].includes(String(selectedLeadDetails?.status || '').toLowerCase()) && (
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const lId = selectedLeadDetails?.id || selectedLeadDetails?._id || selectedLead?.id || selectedLead?._id;
+                      if (!lId) return;
+                      await handleInlineUpdate(lId, 'status', 'Confirmed');
+                      setSelectedLeadDetails(prev => prev ? { ...prev, status: 'Confirmed' } : prev);
+                    }}
+                    className="px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 cursor-pointer shadow-sm transition-all"
+                    title="Confirm lead and immediately sync to Clients Directory and Workspace Jobs"
+                  >
+                    <CheckCircle2 size={14} /> Confirm to Clients & Workspace
                   </button>
                 )}
               </div>
@@ -1995,6 +2091,16 @@ export default function ClientLeads() {
         cancelText="Cancel"
         onConfirm={handleDeleteLead}
         onCancel={() => setDeleteConfirm({ isOpen: false, id: null, name: '' })}
+      />
+
+      {/* LEAD QUOTATION MODAL */}
+      <LeadQuotationModal
+        isOpen={Boolean(quotationModalLead)}
+        onClose={() => setQuotationModalLead(null)}
+        lead={quotationModalLead}
+        onQuotationSent={(updatedLead) => {
+          fetchLeads();
+        }}
       />
     </div>
   );

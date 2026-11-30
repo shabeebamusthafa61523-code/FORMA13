@@ -33,6 +33,7 @@ import fabricationRoutes from './src/routes/fabrication.routes.js';
 import { servePublicPdf } from './src/controllers/account.controller.js';
 import Designation from './src/models/designation.model.js';
 import Department from './src/modules/departments/department.model.js';
+import { syncAllConfirmedLeadsToClients } from './src/services/client.service.js';
 const app = express();
 
 const cloudinaryEnvWarnings = [];
@@ -215,6 +216,13 @@ mongoose.connect(MONGO_URI)
       }
     } catch (seedErr) {
       console.error(' ❌ Failed to seed default departments:', seedErr.message);
+    }
+
+    try {
+      const syncedCount = await syncAllConfirmedLeadsToClients();
+      console.log(` 🔄 Synced ${syncedCount} confirmed client leads to Clients & Workspace.`);
+    } catch (syncErr) {
+      console.error(' ❌ Failed to auto-sync confirmed leads to clients and workspace:', syncErr.message);
     }
   })
   .catch((error) => {

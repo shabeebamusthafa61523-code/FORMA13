@@ -4,7 +4,7 @@ import { fileURLToPath } from 'url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
-const logoPath = path.join(__dirname, '../assets/logo3.png');
+const logoPath = path.join(__dirname, '../assets/forma13_logo.png');
 
 /**
  * Helper to check if a row is essentially empty (ignoring metadata fields)
@@ -47,8 +47,7 @@ export const generateReportPDFBuffer = (report, empName, designation) => {
           doc.image(logoPath, 40, 30, { height: 32 });
         } catch (err) {
           // Fallback branding text
-          doc.fillColor(secondaryColor).font('Helvetica-Bold').fontSize(22).text('KOD.', 40, 40, { continued: true });
-          doc.fillColor(primaryColor).text('brand');
+          doc.fillColor(primaryColor).font('Helvetica-Bold').fontSize(20).text('FORMA 13', 40, 40);
         }
 
         // Document title
@@ -459,7 +458,7 @@ export const generateReportPDFBuffer = (report, empName, designation) => {
         doc.switchToPage(i);
         doc.fillColor('#94a3b8').font('Helvetica').fontSize(7.5);
         doc.text(
-          `Page ${i + 1} of ${pages.count}  |  KOD.brand Command Center © ${new Date().getFullYear()}`,
+          `Page ${i + 1} of ${pages.count}  |  FORMA 13 Command Center © ${new Date().getFullYear()}`,
           40,
           790,
           { align: 'center', width: 515 }

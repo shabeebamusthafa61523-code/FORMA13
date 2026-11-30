@@ -186,6 +186,14 @@ export const createClientLead = async (req, res, next) => {
       .populate('createdBy', 'name email')
       .populate('convertedToClient');
 
+    if (populated) {
+      const isConfirmed = ['confirm', 'confirmed', 'converted'].includes(String(populated.status || '').toLowerCase());
+      const hasQuotation = populated.quotation && Array.isArray(populated.quotation.items) && populated.quotation.items.length > 0;
+      if (isConfirmed || hasQuotation) {
+        await syncLeadChangesToClientsAndWorkspace(populated, currentUserId);
+      }
+    }
+
     return res.status(201).json({
       success: true,
       message: 'Client lead created successfully',
@@ -234,16 +242,13 @@ export const updateClientLead = async (req, res, next) => {
       .populate('convertedToClient');
 
     if (updatedLead) {
-      const isConfirmed = updatedLead.status && ['confirm', 'confirmed', 'converted'].includes(String(updatedLead.status).toLowerCase());
-      if (isConfirmed || updatedLead.convertedToClient) {
-        await syncLeadChangesToClientsAndWorkspace(updatedLead, currentUserId);
-      }
+      await syncLeadChangesToClientsAndWorkspace(updatedLead, currentUserId);
     }
 
     return res.status(200).json({
       success: true,
       message: isConfirming 
-        ? 'Client lead confirmed and added to Clients Directory!' 
+        ? 'Client lead confirmed and added to Clients Directory & Workspace!' 
         : 'Client lead updated successfully',
       data: updatedLead
     });
