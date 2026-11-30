@@ -106,7 +106,8 @@ const QuotationInvoiceModal = ({
   client,
   job,
   quotationItems = [],
-  financials = {}
+  financials = {},
+  onQuotationSent
 }) => {
   const invoiceRef = useRef(null);
   const { showToast } = useToast();
@@ -327,7 +328,7 @@ const QuotationInvoiceModal = ({
   const phone = client?.phone || job?.clientPhone || '';
   const siteAddress = client?.address || job?.siteAddress || '';
   const gstNumber = client?.gstNumber || '';
-  const invoiceNumber = `FAB-QT-${job?.jobId || '2026-001'}`;
+  const invoiceNumber = job?.quotationNo || (job?.jobId?.startsWith('FAB-QT-') ? job.jobId : `FAB-QT-${job?.jobId || '2026-001'}`);
   const issueDate = formatDate(customInvoiceDate || new Date());
   
   // Financial Totals
@@ -604,6 +605,10 @@ const QuotationInvoiceModal = ({
           showToast(`Quotation Image '${imgData.filename}' downloaded! Click 📎 in WhatsApp to attach the picture image.`, 'success');
         }
       }
+
+      if (typeof onQuotationSent === 'function') {
+        onQuotationSent('whatsapp');
+      }
     } catch (err) {
       console.error('Failed to send WhatsApp image:', err);
       if (showToast) showToast('Failed to prepare Quotation image. Please try again.', 'error');
@@ -643,6 +648,10 @@ const QuotationInvoiceModal = ({
         await html2pdfFunc().set(opt).from(element).save();
       } else {
         window.print();
+      }
+
+      if (typeof onQuotationSent === 'function') {
+        onQuotationSent('pdf');
       }
     } catch (err) {
       console.error('Failed to generate PDF:', err);

@@ -109,6 +109,9 @@ export const syncLeadToClient = async (lead, currentUserId) => {
           }
         }
       );
+
+      // Auto-transfer quotation from Lead to FabricationJob so it's immediately present under Client & Workspace
+      await syncLeadQuotationToJob(lead, client, currentUserId);
     }
 
     return client;
@@ -145,12 +148,14 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
     }
 
     const isConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+    const hasQuotation = lead.quotation && Array.isArray(lead.quotation.items) && lead.quotation.items.length > 0;
 
     if (!client) {
-      if (isConfirmed) {
+      if (isConfirmed || hasQuotation || lead.convertedToClient) {
         client = await syncLeadToClient(lead, currentUserId);
+      } else {
+        return null;
       }
-      return client;
     }
 
     // Client exists - propagate updated fields
@@ -191,7 +196,7 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
       }
       await ClientLead.findByIdAndUpdate(lead._id, {
         convertedToClient: client._id,
-        convertedAt: lead.convertedAt || new Date()
+        convertedAt: lead.convertedAt || (isConfirmed ? new Date() : undefined)
       });
     }
 
@@ -207,9 +212,146 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
       }
     );
 
+    // Auto-transfer quotation from Lead to FabricationJob so it's immediately present under Workspace in MongoDB
+    if (isConfirmed || lead.convertedToClient || hasQuotation) {
+      await syncLeadQuotationToJob(lead, client, currentUserId);
+    }
+
     return client;
   } catch (err) {
     console.error('Error syncing lead changes to clients and workspace:', err);
+    return null;
+  }
+};
+
+/**
+ * Automatically carries over the quotation created on a ClientLead into the
+ * client's Workspace FabricationJob upon confirmation/conversion, and ensures
+ * a Workspace FabricationJob exists even if quotation items are not yet populated.
+ */
+export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
+  try {
+    if (!lead || !client) return null;
+
+    let job = await FabricationJob.findOne({ client: client._id });
+    if (!job && client.phone) {
+      job = await FabricationJob.findOne({ clientPhone: client.phone });
+    }
+
+    const qItems = lead.quotation?.items;
+    const hasQuotationItems = Array.isArray(qItems) && qItems.length > 0;
+
+    const mappedQuotationItems = hasQuotationItems ? qItems.map(it => ({
+      description: it.description || 'Quotation Item',
+      material: it.material || '',
+      quantity: Number(it.quantity) || 1,
+      unit: it.unit || 'Sq.Ft',
+      unitPrice: Number(it.unitPrice || it.rate) || 0,
+      discountType: it.discountType || 'fixed',
+      discountValue: Number(it.discountValue) || 0,
+      discountAmount: Number(it.discountAmount) || 0,
+      amount: Number(it.amount) || ((Number(it.quantity) || 1) * (Number(it.unitPrice || it.rate) || 0)),
+      notes: it.notes || '',
+      subItems: Array.isArray(it.subItems) ? it.subItems.map(s => ({
+        title: s.title || '',
+        quantity: Number(s.quantity) || 1,
+        unit: s.unit || 'Nos',
+        unitPrice: Number(s.unitPrice) || 0,
+        price: Number(s.price) || 0,
+        notes: s.notes || ''
+      })) : []
+    })) : [];
+
+    if (!job) {
+      const currentYear = new Date().getFullYear();
+      const prefix = `FAB-${currentYear}-`;
+      const latestJob = await FabricationJob.findOne({ jobId: { $regex: `^${prefix}` } })
+        .sort({ jobId: -1 })
+        .exec();
+
+      let nextSeq = 1;
+      if (latestJob && latestJob.jobId) {
+        const parts = latestJob.jobId.split('-');
+        const seq = parseInt(parts[2], 10);
+        if (!isNaN(seq)) nextSeq = seq + 1;
+      }
+      const jobId = `${prefix}${String(nextSeq).padStart(4, '0')}`;
+
+      const isLeadConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+      const jobStatus = isLeadConfirmed ? 'Confirmed / In Progress' : 'Quotation Stage';
+
+      job = new FabricationJob({
+        jobId,
+        jobTitle: lead.interestedService || lead.quotation?.scope || `${client.clientName} - Fabrication Work`,
+        client: client._id,
+        clientName: client.clientName,
+        clientPhone: client.phone,
+        clientEmail: client.email || '',
+        siteAddress: client.address || lead.city || '',
+        status: jobStatus,
+        startDate: lead.quotation?.date || lead.leadsReceivedDate || new Date(),
+        quotationItems: mappedQuotationItems,
+        quotationDiscount: lead.quotation?.discount || { type: 'fixed', value: 0, amount: 0 },
+        terms: lead.quotation?.terms || [],
+        notes: `Lead Source: ${lead.source || 'Client Leads'}${lead.quotation?.quotationNo ? ` | Quotation Ref: ${lead.quotation.quotationNo}` : ''}`,
+        createdBy: currentUserId || lead.createdBy
+      });
+      await job.save();
+    } else {
+      let needsSave = false;
+      if (!job.client || String(job.client) !== String(client._id)) {
+        job.client = client._id;
+        needsSave = true;
+      }
+      if (client.clientName && job.clientName !== client.clientName) {
+        job.clientName = client.clientName;
+        needsSave = true;
+      }
+      if (client.phone && job.clientPhone !== client.phone) {
+        job.clientPhone = client.phone;
+        needsSave = true;
+      }
+      if (client.email && job.clientEmail !== client.email) {
+        job.clientEmail = client.email;
+        needsSave = true;
+      }
+      if (!job.siteAddress && (client.address || lead.city)) {
+        job.siteAddress = client.address || lead.city;
+        needsSave = true;
+      }
+      if (lead.interestedService && !job.jobTitle) {
+        job.jobTitle = lead.interestedService;
+        needsSave = true;
+      }
+      const isLeadConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+      if (isLeadConfirmed && job.status === 'Quotation Stage') {
+        job.status = 'Confirmed / In Progress';
+        needsSave = true;
+      }
+
+      if (hasQuotationItems) {
+        job.quotationItems = mappedQuotationItems;
+        if (lead.quotation?.discount) job.quotationDiscount = lead.quotation.discount;
+        if (lead.quotation?.terms && lead.quotation.terms.length > 0) job.terms = lead.quotation.terms;
+        needsSave = true;
+      }
+
+      if (needsSave) {
+        await job.save();
+      }
+    }
+
+    if (job && hasQuotationItems) {
+      try {
+        await syncQuotationToSales(job);
+      } catch (sErr) {
+        console.warn('Sync quotation to sales failed on lead conversion:', sErr.message);
+      }
+    }
+
+    return job;
+  } catch (err) {
+    console.error('Error syncing lead quotation to job:', err);
     return null;
   }
 };
@@ -285,33 +427,55 @@ export const syncClientChangesToLeadsAndWorkspace = async (client) => {
 };
 
 /**
- * Auto-syncs any confirmed client leads that don't yet have a Client entry
+ * Auto-syncs any confirmed client leads and any leads with quotations so they appear in Workspace in MongoDB
  */
 export const syncAllConfirmedLeadsToClients = async () => {
   try {
-    const unsyncedLeads = await ClientLead.find({
-      status: { $in: ['Confirm', 'Confirmed', 'Converted'] },
-      $or: [
-        { convertedToClient: null },
-        { convertedToClient: { $exists: false } }
-      ]
+    const confirmedLeads = await ClientLead.find({
+      status: { $regex: '^(confirm|confirmed|converted)$', $options: 'i' }
     });
 
-    if (!unsyncedLeads || unsyncedLeads.length === 0) return;
-
-    for (const lead of unsyncedLeads) {
+    let syncedCount = 0;
+    for (const lead of (confirmedLeads || [])) {
       const client = await syncLeadToClient(lead, lead.createdBy);
       if (client) {
-        lead.convertedToClient = client._id;
-        lead.convertedAt = lead.convertedAt || new Date();
-        lead.status = 'Confirmed';
-        await lead.save();
+        if (!lead.convertedToClient || String(lead.convertedToClient) !== String(client._id)) {
+          lead.convertedToClient = client._id;
+          lead.convertedAt = lead.convertedAt || new Date();
+          lead.status = 'Confirmed';
+          await lead.save();
+        }
+        await syncLeadQuotationToJob(lead, client, lead.createdBy);
+        syncedCount++;
       }
     }
+
+    // Also sync any leads that have quotation items added so they appear in Workspace under Quotation Stage
+    const quotationLeads = await ClientLead.find({
+      'quotation.items.0': { $exists: true },
+      status: { $not: { $regex: '^(confirm|confirmed|converted)$', $options: 'i' } }
+    });
+
+    for (const lead of (quotationLeads || [])) {
+      const client = await syncLeadToClient(lead, lead.createdBy);
+      if (client) {
+        if (!lead.convertedToClient || String(lead.convertedToClient) !== String(client._id)) {
+          lead.convertedToClient = client._id;
+          await lead.save();
+        }
+        await syncLeadQuotationToJob(lead, client, lead.createdBy);
+        syncedCount++;
+      }
+    }
+
+    return syncedCount;
   } catch (err) {
-    console.warn('Auto-sync confirmed leads to clients warning:', err.message);
+    console.warn('Auto-sync confirmed leads and quotations warning:', err.message);
+    return 0;
   }
 };
+
+export const syncAllConfirmedLeads = syncAllConfirmedLeadsToClients;
 
 export const fetchClientStats = async () => {
   const totalClients = await Client.countDocuments();

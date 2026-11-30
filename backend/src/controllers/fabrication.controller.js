@@ -13,7 +13,7 @@ import {
 import FabricationJob from '../models/fabricationJob.model.js';
 import User from '../models/user.model.js';
 import Client from '../models/client.model.js';
-import { syncClientChangesToLeadsAndWorkspace } from '../services/client.service.js';
+import { syncClientChangesToLeadsAndWorkspace, syncAllConfirmedLeadsToClients } from '../services/client.service.js';
 import QuotationTerm from '../models/quotationTerm.model.js';
 import FabricationMaterial from '../models/fabricationMaterial.model.js';
 import FabricationWorkScope from '../models/fabricationWorkScope.model.js';
@@ -136,6 +136,12 @@ const generateJobId = async () => {
 // 1. Get all fabrication jobs with filters & top metrics
 export const getFabricationJobs = async (req, res) => {
   try {
+    try {
+      await syncAllConfirmedLeadsToClients();
+    } catch (syncErr) {
+      console.warn('Auto-sync confirmed leads to workspace warning:', syncErr.message);
+    }
+
     const { search, status, startDate, endDate, page = 1, limit = 50 } = req.query;
 
     const query = { jobId: { $nin: ['FAB-GLOBAL-CONFIG', 'FAB-CONFIG-MASTER'] } };
