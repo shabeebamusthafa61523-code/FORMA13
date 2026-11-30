@@ -1088,24 +1088,70 @@ export const getCashBook = async (req, res) => {
 
 export const getLiquidPositionSetting = async (req, res) => {
   try {
-    const setting = await AppSetting.findOne({ key: 'currentCashInHand' });
-    const amount = setting ? Number(setting.value) : 63100;
-    return res.status(200).json({ success: true, amount });
+    const cashSetting = await AppSetting.findOne({ key: 'currentCashInHand' });
+    const bankSetting = await AppSetting.findOne({ key: 'currentBankInHand' });
+    const cashAmount = cashSetting ? Number(cashSetting.value) : 63100;
+    const bankAmount = bankSetting ? Number(bankSetting.value) : 71447;
+    const totalLiquid = cashAmount + bankAmount;
+
+    return res.status(200).json({
+      success: true,
+      amount: cashAmount,
+      cashAmount,
+      bankAmount,
+      totalLiquid
+    });
   } catch (err) {
-    return res.status(500).json({ success: false, message: err.message, amount: 63100 });
+    return res.status(500).json({
+      success: false,
+      message: err.message,
+      amount: 63100,
+      cashAmount: 63100,
+      bankAmount: 71447,
+      totalLiquid: 134547
+    });
   }
 };
 
 export const updateLiquidPositionSetting = async (req, res) => {
   try {
-    const { amount } = req.body;
-    const num = Number(amount) || 0;
-    const setting = await AppSetting.findOneAndUpdate(
-      { key: 'currentCashInHand' },
-      { value: num, updatedAt: new Date() },
-      { upsert: true, returnDocument: 'after' }
-    );
-    return res.status(200).json({ success: true, amount: setting.value });
+    const { amount, cashAmount, bankAmount, type } = req.body;
+
+    let updatedCash = null;
+    let updatedBank = null;
+
+    if (type === 'bank' || bankAmount !== undefined) {
+      const bVal = Number(bankAmount !== undefined ? bankAmount : amount) || 0;
+      const bSet = await AppSetting.findOneAndUpdate(
+        { key: 'currentBankInHand' },
+        { value: bVal, updatedAt: new Date(), description: 'Current in-hand UPI / Bank transfer balance' },
+        { upsert: true, returnDocument: 'after' }
+      );
+      updatedBank = bSet.value;
+    }
+
+    if (type === 'cash' || cashAmount !== undefined || (type !== 'bank' && bankAmount === undefined && amount !== undefined)) {
+      const cVal = Number(cashAmount !== undefined ? cashAmount : amount) || 0;
+      const cSet = await AppSetting.findOneAndUpdate(
+        { key: 'currentCashInHand' },
+        { value: cVal, updatedAt: new Date(), description: 'Current physical cash in hand' },
+        { upsert: true, returnDocument: 'after' }
+      );
+      updatedCash = cSet.value;
+    }
+
+    const cSetting = await AppSetting.findOne({ key: 'currentCashInHand' });
+    const bSetting = await AppSetting.findOne({ key: 'currentBankInHand' });
+    const finalCash = cSetting ? Number(cSetting.value) : 63100;
+    const finalBank = bSetting ? Number(bSetting.value) : 71447;
+
+    return res.status(200).json({
+      success: true,
+      amount: updatedCash !== null ? updatedCash : finalCash,
+      cashAmount: finalCash,
+      bankAmount: finalBank,
+      totalLiquid: finalCash + finalBank
+    });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
   }
