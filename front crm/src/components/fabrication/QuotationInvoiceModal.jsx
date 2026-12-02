@@ -107,7 +107,8 @@ const QuotationInvoiceModal = ({
   job,
   quotationItems = [],
   financials = {},
-  onQuotationSent
+  onQuotationSent,
+  isLeadQuotation = false
 }) => {
   const invoiceRef = useRef(null);
   const { showToast } = useToast();
@@ -791,54 +792,60 @@ const QuotationInvoiceModal = ({
               <strong className="text-slate-900 font-bold">{formatCurrency(totalQuoted)}</strong>
             </div>
 
-            <div className="flex items-center gap-1 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg text-emerald-800 shadow-xs">
-              <span className="text-emerald-600 text-[11px]">Received:</span>
-              <strong className="font-bold">{formatCurrency(amountReceived)}</strong>
-            </div>
+            {!isLeadQuotation && (
+              <>
+                <div className="flex items-center gap-1 bg-emerald-50 border border-emerald-200 px-2.5 py-1 rounded-lg text-emerald-800 shadow-xs">
+                  <span className="text-emerald-600 text-[11px]">Received:</span>
+                  <strong className="font-bold">{formatCurrency(amountReceived)}</strong>
+                </div>
 
-            <div className={`flex items-center gap-1 border px-2.5 py-1 rounded-lg shadow-xs ${
-              isFullyPaid 
-                ? 'bg-emerald-50 border-emerald-300 text-emerald-800' 
-                : 'bg-amber-50 border-amber-200 text-amber-800'
-            }`}>
-              <span className={isFullyPaid ? 'text-emerald-700 text-[11px] font-bold' : 'text-amber-600 text-[11px]'}>
-                {isFullyPaid ? 'Status:' : 'Balance:'}
-              </span>
-              <strong className="font-bold">
-                {isFullyPaid ? 'Settled (Paid)' : formatCurrency(balanceDue)}
-              </strong>
-            </div>
+                <div className={`flex items-center gap-1 border px-2.5 py-1 rounded-lg shadow-xs ${
+                  isFullyPaid 
+                    ? 'bg-emerald-50 border-emerald-300 text-emerald-800' 
+                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                }`}>
+                  <span className={isFullyPaid ? 'text-emerald-700 text-[11px] font-bold' : 'text-amber-600 text-[11px]'}>
+                    {isFullyPaid ? 'Status:' : 'Balance:'}
+                  </span>
+                  <strong className="font-bold">
+                    {isFullyPaid ? 'Settled (Paid)' : formatCurrency(balanceDue)}
+                  </strong>
+                </div>
 
-            <div className="flex items-center gap-1 bg-white border border-slate-200 px-2.5 py-1 rounded-lg text-slate-700 shadow-xs">
-              <span className="text-slate-500 text-[11px]">Direct Cost:</span>
-              <strong className="font-semibold">{formatCurrency(totalDirectCost)}</strong>
-            </div>
+                <div className="flex items-center gap-1 bg-white border border-slate-200 px-2.5 py-1 rounded-lg text-slate-700 shadow-xs">
+                  <span className="text-slate-500 text-[11px]">Direct Cost:</span>
+                  <strong className="font-semibold">{formatCurrency(totalDirectCost)}</strong>
+                </div>
 
-            <div className={`flex items-center gap-1 px-2.5 py-1 rounded-lg border shadow-xs ${
-              netProfit >= 0 
-                ? 'bg-indigo-50 border-indigo-200 text-indigo-800' 
-                : 'bg-rose-50 border-rose-200 text-rose-800'
-            }`}>
-              <span className="text-[11px]">Margin:</span>
-              <strong className="font-bold">{formatCurrency(netProfit)}</strong>
-            </div>
+                <div className={`flex items-center gap-1 px-2.5 py-1 rounded-lg border shadow-xs ${
+                  netProfit >= 0 
+                    ? 'bg-indigo-50 border-indigo-200 text-indigo-800' 
+                    : 'bg-rose-50 border-rose-200 text-rose-800'
+                }`}>
+                  <span className="text-[11px]">Margin:</span>
+                  <strong className="font-bold">{formatCurrency(netProfit)}</strong>
+                </div>
+              </>
+            )}
           </div>
 
           {/* Toggle Switch for Overall Ledger Inclusion */}
-          <button
-            type="button"
-            onClick={() => setShowOverallSummary(!showOverallSummary)}
-            className="flex items-center gap-2.5 cursor-pointer select-none bg-white hover:bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs transition-all self-start lg:self-auto"
-          >
-            <span className="text-xs font-semibold text-slate-700">Include Overall Ledger in PDF</span>
-            <div className={`w-8 h-4.5 flex items-center rounded-full p-0.5 transition-colors duration-200 ${
-              showOverallSummary ? 'bg-indigo-600' : 'bg-slate-300'
-            }`}>
-              <div className={`bg-white w-3.5 h-3.5 rounded-full shadow-md transform transition-transform duration-200 ${
-                showOverallSummary ? 'translate-x-3.5' : 'translate-x-0'
-              }`} />
-            </div>
-          </button>
+          {!isLeadQuotation && (
+            <button
+              type="button"
+              onClick={() => setShowOverallSummary(!showOverallSummary)}
+              className="flex items-center gap-2.5 cursor-pointer select-none bg-white hover:bg-slate-50 px-3 py-1.5 rounded-xl border border-slate-200 shadow-xs transition-all self-start lg:self-auto"
+            >
+              <span className="text-xs font-semibold text-slate-700">Include Overall Ledger in PDF</span>
+              <div className={`w-8 h-4.5 flex items-center rounded-full p-0.5 transition-colors duration-200 ${
+                showOverallSummary ? 'bg-indigo-600' : 'bg-slate-300'
+              }`}>
+                <div className={`bg-white w-3.5 h-3.5 rounded-full shadow-md transform transition-transform duration-200 ${
+                  showOverallSummary ? 'translate-x-3.5' : 'translate-x-0'
+                }`} />
+              </div>
+            </button>
+          )}
         </div>
 
         {/* TERMS & CONDITIONS MANAGEMENT DRAWER (COLLAPSIBLE) */}
@@ -1295,15 +1302,15 @@ const QuotationInvoiceModal = ({
                 )}
 
                 {/* Advance / Amount Received: ONLY shown if there is an unpaid balance remaining */}
-                {!isFullyPaid && amountReceived > 0 && (
+                {!isLeadQuotation && !isFullyPaid && amountReceived > 0 && (
                   <div className="flex justify-between items-center text-emerald-700 font-semibold">
                     <span>Advance / Amount Received:</span>
                     <span className="font-mono font-bold">− {formatCurrency(amountReceived)}</span>
                   </div>
                 )}
 
-                {/* Final Net Balance Due Standout Box: ONLY shown if there is an unpaid balance */}
-                {!isFullyPaid && balanceDue > 0 && (
+                {/* Final Net Balance Due Standout Box: ONLY shown if there is an unpaid balance (hidden on Client Leads quotations) */}
+                {!isLeadQuotation && !isFullyPaid && balanceDue > 0 && (
                   <div 
                     className="p-2.5 rounded-lg border mt-1 flex justify-between items-center"
                     style={{ backgroundColor: '#0f172a', borderColor: '#0f172a', color: '#ffffff' }}
@@ -1319,14 +1326,14 @@ const QuotationInvoiceModal = ({
               </div>
             </div>
 
-            {/* Approved FORM13 Signature Area */}
+            {/* Approved FORMA13 Signature Area */}
             <div className="pt-4 border-t flex justify-end" style={{ borderColor: '#e2e8f0' }}>
               <div className="text-right space-y-1 shrink-0">
                 <div className="h-9 flex items-end justify-end">
                   <div style={{ width: '180px', borderBottom: '1.5px dashed #64748b' }} />
                 </div>
                 <p className="font-bold text-[11px] uppercase tracking-wider" style={{ color: '#0f172a' }}>
-                  Approved FORM13 Signature
+                  Approved FORMA13 Signature
                 </p>
                 <p className="text-[10px]" style={{ color: '#64748b' }}>
                   Authorized Signatory

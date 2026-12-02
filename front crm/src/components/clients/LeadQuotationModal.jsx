@@ -1742,6 +1742,7 @@ const LeadQuotationModal = ({
       <QuotationInvoiceModal
         isOpen={isInvoiceOpen}
         onClose={() => setIsInvoiceOpen(false)}
+        isLeadQuotation={true}
         client={{
           companyName: lead.companyName || lead.leadName,
           clientName: lead.leadName || lead.companyName,
