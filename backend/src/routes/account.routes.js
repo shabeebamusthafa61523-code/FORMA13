@@ -66,7 +66,9 @@ import {
   getAdditionalIncomes,
   createAdditionalIncome,
   updateAdditionalIncome,
-  deleteAdditionalIncome
+  deleteAdditionalIncome,
+  getLiquidPositionSetting,
+  updateLiquidPositionSetting
 } from '../controllers/account.controller.js';
 import protectRoute from '../middleware/auth.middleware.js';
 import upload from '../middleware/upload.middleware.js';
@@ -155,6 +157,8 @@ router.delete('/salary-payments/:id', deleteSalaryPayment);
 
 // ── Cash Book Routes ──
 router.get('/cash-book', getCashBook);
+router.get('/liquid-position-setting', getLiquidPositionSetting);
+router.post('/liquid-position-setting', updateLiquidPositionSetting);
 
 // ── Operation Accounts Routes ──
 router.get('/operations', getOperations);

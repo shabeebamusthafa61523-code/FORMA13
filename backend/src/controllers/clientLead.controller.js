@@ -188,8 +188,7 @@ export const createClientLead = async (req, res, next) => {
 
     if (populated) {
       const isConfirmed = ['confirm', 'confirmed', 'converted'].includes(String(populated.status || '').toLowerCase());
-      const hasQuotation = populated.quotation && Array.isArray(populated.quotation.items) && populated.quotation.items.length > 0;
-      if (isConfirmed || hasQuotation) {
+      if (isConfirmed) {
         await syncLeadChangesToClientsAndWorkspace(populated, currentUserId);
       }
     }

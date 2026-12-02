@@ -1831,7 +1831,7 @@ export default function ClientLeads() {
                         View / Edit Quotation
                       </button>
                     </div>
-                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+                    <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-xs">
                       <div>
                         <span className="text-[10px] text-slate-400 block">Total Quoted</span>
                         <strong className="font-mono text-slate-900 dark:text-white">
@@ -1842,12 +1842,6 @@ export default function ClientLeads() {
                         <span className="text-[10px] text-slate-400 block">Advance (50%)</span>
                         <strong className="font-mono text-emerald-600">
                           ₹{(selectedLeadDetails.quotation.advanceRequired || 0).toLocaleString('en-IN')}
-                        </strong>
-                      </div>
-                      <div>
-                        <span className="text-[10px] text-slate-400 block">Balance Due</span>
-                        <strong className="font-mono text-amber-600">
-                          ₹{(selectedLeadDetails.quotation.balanceDue || 0).toLocaleString('en-IN')}
                         </strong>
                       </div>
                       <div>

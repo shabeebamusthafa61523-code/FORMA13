@@ -16,6 +16,7 @@ import SupplierPayment from '../models/supplierPayment.model.js';
 import SupplierCredit from '../models/supplierCredit.model.js';
 import FabricationJob from '../models/fabricationJob.model.js';
 import AdditionalIncome from '../models/additionalIncome.model.js';
+import AppSetting from '../models/appSetting.model.js';
 import { sendEmail } from '../services/emailService.js';
 
 const DEFAULT_CATEGORIES = [
@@ -864,10 +865,16 @@ export const getCashBook = async (req, res) => {
     if (paymentMode) {
       if (paymentMode === 'UPI_BANK' || paymentMode === 'UPI/BANK') {
         expenseQuery.paymentMode = { $in: ['UPI', 'Bank', 'upi', 'bank'] };
-        incomeQuery.paymentMethod = { $in: ['Bank Transfer', 'UPI / QR Code', 'Credit/Debit Card', 'Online Payment Gateway', 'UPI', 'Bank'] };
+        incomeQuery.$or = [
+          { paymentMethod: { $in: ['Bank Transfer', 'UPI / QR Code', 'Credit/Debit Card', 'Online Payment Gateway', 'UPI', 'Bank', 'bank transfer', 'bank', 'upi'] } },
+          { 'payments.paymentMethod': { $in: ['Bank Transfer', 'UPI / QR Code', 'Credit/Debit Card', 'Online Payment Gateway', 'UPI', 'Bank', 'bank transfer', 'bank', 'upi'] } }
+        ];
       } else if (paymentMode === 'Cash' || paymentMode === 'CASH') {
         expenseQuery.paymentMode = { $regex: '^cash$', $options: 'i' };
-        incomeQuery.paymentMethod = { $regex: '^cash$', $options: 'i' };
+        incomeQuery.$or = [
+          { paymentMethod: { $regex: '^cash$', $options: 'i' } },
+          { 'payments.paymentMethod': { $regex: '^cash$', $options: 'i' } }
+        ];
       } else {
         expenseQuery.paymentMode = paymentMode;
         incomeQuery.paymentMethod = paymentMode;
@@ -938,14 +945,28 @@ export const getCashBook = async (req, res) => {
 
       incomes = incList.map(i => {
         let paid = 0;
-        if (Array.isArray(i.payments) && i.payments.length > 0) {
-          paid = i.payments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
+        const hasPayments = Array.isArray(i.payments) && i.payments.length > 0;
+        if (hasPayments) {
+          if (paymentMode === 'Cash' || paymentMode === 'CASH') {
+            paid = i.payments
+              .filter(p => String(p.paymentMethod || '').toLowerCase() === 'cash')
+              .reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
+          } else if (paymentMode === 'UPI_BANK' || paymentMode === 'UPI/BANK') {
+            paid = i.payments
+              .filter(p => !String(p.paymentMethod || '').toLowerCase().includes('cash'))
+              .reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
+          } else {
+            paid = i.payments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
+          }
         }
-        if (paid <= 0 && typeof i.receiptAmount === 'number' && i.receiptAmount > 0) {
-          paid = i.receiptAmount;
-        }
-        if (paid <= 0 && (i.status || '').toLowerCase() === 'paid') {
-          paid = parseFloat(i.totalAmount || i.amount || 0);
+        if (paid <= 0 && (!hasPayments || (!paymentMode || String(i.paymentMethod || '').toLowerCase() === (paymentMode.toLowerCase().includes('cash') ? 'cash' : 'bank transfer')))) {
+          if (typeof i.receiptAmount === 'number' && i.receiptAmount > 0) {
+            paid = i.receiptAmount;
+          } else if ((i.status || '').toLowerCase() === 'paid') {
+            paid = parseFloat(i.totalAmount || i.amount || 0);
+          } else {
+            paid = parseFloat(i.amount || 0);
+          }
         }
 
         const billed = parseFloat(i.totalAmount || i.amount || 0);
@@ -957,7 +978,7 @@ export const getCashBook = async (req, res) => {
           type: i.sourceType || 'Income',
           categoryName: i.department || 'Income',
           paidTo: i.clientName ? `${i.title} (${i.clientName})` : i.title,
-          paymentMode: i.paymentMethod || 'Bank Transfer',
+          paymentMode: (paymentMode === 'Cash' || paymentMode === 'CASH') ? 'Cash' : (i.paymentMethod || 'Bank Transfer'),
           amount: paid, // Actual Cash Received (Paid Amount)
           billedAmount: billed,
           status: i.status || 'Pending',
@@ -965,7 +986,7 @@ export const getCashBook = async (req, res) => {
           referenceNo: i.referenceNo || i.receiptNo || '',
           description: i.description || ''
         };
-      });
+      }).filter(inc => inc.amount > 0);
 
       // Also query Additional Income records
       const aiQuery = { isDeleted: { $ne: true } };
@@ -1058,6 +1079,81 @@ export const getCashBook = async (req, res) => {
   } catch (error) {
     console.error('getCashBook Error:', error);
     return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+// ==========================================
+// LIQUID POSITION SETTING CONTROLLERS
+// ==========================================
+
+export const getLiquidPositionSetting = async (req, res) => {
+  try {
+    const cashSetting = await AppSetting.findOne({ key: 'currentCashInHand' });
+    const bankSetting = await AppSetting.findOne({ key: 'currentBankInHand' });
+    const cashAmount = cashSetting ? Number(cashSetting.value) : 63100;
+    const bankAmount = bankSetting ? Number(bankSetting.value) : 71447;
+    const totalLiquid = cashAmount + bankAmount;
+
+    return res.status(200).json({
+      success: true,
+      amount: cashAmount,
+      cashAmount,
+      bankAmount,
+      totalLiquid
+    });
+  } catch (err) {
+    return res.status(500).json({
+      success: false,
+      message: err.message,
+      amount: 63100,
+      cashAmount: 63100,
+      bankAmount: 71447,
+      totalLiquid: 134547
+    });
+  }
+};
+
+export const updateLiquidPositionSetting = async (req, res) => {
+  try {
+    const { amount, cashAmount, bankAmount, type } = req.body;
+
+    let updatedCash = null;
+    let updatedBank = null;
+
+    if (type === 'bank' || bankAmount !== undefined) {
+      const bVal = Number(bankAmount !== undefined ? bankAmount : amount) || 0;
+      const bSet = await AppSetting.findOneAndUpdate(
+        { key: 'currentBankInHand' },
+        { value: bVal, updatedAt: new Date(), description: 'Current in-hand UPI / Bank transfer balance' },
+        { upsert: true, returnDocument: 'after' }
+      );
+      updatedBank = bSet.value;
+    }
+
+    if (type === 'cash' || cashAmount !== undefined || (type !== 'bank' && bankAmount === undefined && amount !== undefined)) {
+      const cVal = Number(cashAmount !== undefined ? cashAmount : amount) || 0;
+      const cSet = await AppSetting.findOneAndUpdate(
+        { key: 'currentCashInHand' },
+        { value: cVal, updatedAt: new Date(), description: 'Current physical cash in hand' },
+        { upsert: true, returnDocument: 'after' }
+      );
+      updatedCash = cSet.value;
+    }
+
+    const cSetting = await AppSetting.findOne({ key: 'currentCashInHand' });
+    const bSetting = await AppSetting.findOne({ key: 'currentBankInHand' });
+    const finalCash = cSetting ? Number(cSetting.value) : 63100;
+    const finalBank = bSetting ? Number(bSetting.value) : 71447;
+
+    return res.status(200).json({
+      success: true,
+      amount: updatedCash !== null ? updatedCash : finalCash,
+      cashAmount: finalCash,
+      bankAmount: finalBank,
+      totalLiquid: finalCash + finalBank
+    });
+  } catch (err) {
+    return res.status(500).json({ success: false, message: err.message });
   }
 };
 

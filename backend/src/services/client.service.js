@@ -1,7 +1,7 @@
 import Client from '../models/client.model.js';
 import ClientLead from '../models/clientLead.model.js';
 import FabricationJob from '../models/fabricationJob.model.js';
-import { syncQuotationToSales } from './fabricationAccountsSync.service.js';
+import { syncQuotationToSales, deleteEntireJobFinancials } from './fabricationAccountsSync.service.js';
 
 export const generateClientId = async () => {
   const currentYear = new Date().getFullYear();
@@ -28,6 +28,11 @@ export const generateClientId = async () => {
 export const syncLeadToClient = async (lead, currentUserId) => {
   try {
     if (!lead) return null;
+
+    const isConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+    if (!isConfirmed && !lead.convertedToClient) {
+      return null;
+    }
 
     let client = null;
     if (lead.convertedToClient) {
@@ -129,6 +134,35 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
   try {
     if (!lead) return null;
 
+    const isConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+
+    // If the lead is not confirmed, it MUST NOT create or show a job in Workspace!
+    if (!isConfirmed) {
+      // If an unconfirmed job was previously created in Workspace (e.g. Quotation Stage), remove it
+      const clientId = lead.convertedToClient;
+      const cleanPhone = String(lead.phone || '').trim();
+      const jobQuery = {
+        $or: [
+          ...(clientId ? [{ client: clientId }] : []),
+          ...(cleanPhone ? [{ clientPhone: cleanPhone }] : [])
+        ],
+        status: 'Quotation Stage'
+      };
+
+      if (clientId || cleanPhone) {
+        const rogueJobs = await FabricationJob.find(jobQuery);
+        for (const rj of rogueJobs) {
+          await FabricationJob.findByIdAndDelete(rj._id);
+          try {
+            await deleteEntireJobFinancials(rj.jobId);
+          } catch (e) {
+            console.warn('Financial cleanup warning:', e.message);
+          }
+        }
+      }
+      return null;
+    }
+
     let client = null;
     if (lead.convertedToClient) {
       client = await Client.findById(lead.convertedToClient);
@@ -147,16 +181,10 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
       client = await Client.findOne({ email: cleanEmail });
     }
 
-    const isConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
-    const hasQuotation = lead.quotation && Array.isArray(lead.quotation.items) && lead.quotation.items.length > 0;
-
     if (!client) {
-      if (isConfirmed || hasQuotation || lead.convertedToClient) {
-        client = await syncLeadToClient(lead, currentUserId);
-      } else {
-        return null;
-      }
+      client = await syncLeadToClient(lead, currentUserId);
     }
+    if (!client) return null;
 
     // Client exists - propagate updated fields
     const targetClientName = (lead.leadName || lead.companyName || '').trim();
@@ -179,7 +207,7 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
       client.email = cleanEmail;
       clientUpdated = true;
     }
-    if (isConfirmed && client.status !== 'Active') {
+    if (client.status !== 'Active') {
       client.status = 'Active';
       clientUpdated = true;
     }
@@ -191,12 +219,10 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
     // Ensure lead points to this client
     if (!lead.convertedToClient && client._id) {
       lead.convertedToClient = client._id;
-      if (isConfirmed) {
-        lead.convertedAt = lead.convertedAt || new Date();
-      }
+      lead.convertedAt = lead.convertedAt || new Date();
       await ClientLead.findByIdAndUpdate(lead._id, {
         convertedToClient: client._id,
-        convertedAt: lead.convertedAt || (isConfirmed ? new Date() : undefined)
+        convertedAt: lead.convertedAt
       });
     }
 
@@ -213,9 +239,7 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
     );
 
     // Auto-transfer quotation from Lead to FabricationJob so it's immediately present under Workspace in MongoDB
-    if (isConfirmed || lead.convertedToClient || hasQuotation) {
-      await syncLeadQuotationToJob(lead, client, currentUserId);
-    }
+    await syncLeadQuotationToJob(lead, client, currentUserId);
 
     return client;
   } catch (err) {
@@ -232,6 +256,12 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
 export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
   try {
     if (!lead || !client) return null;
+
+    const isLeadConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+    if (!isLeadConfirmed) {
+      // ONLY confirmed leads can create or sync to a FabricationJob in Workspace!
+      return null;
+    }
 
     let job = await FabricationJob.findOne({ client: client._id });
     if (!job && client.phone) {
@@ -277,9 +307,6 @@ export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
       }
       const jobId = `${prefix}${String(nextSeq).padStart(4, '0')}`;
 
-      const isLeadConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
-      const jobStatus = isLeadConfirmed ? 'Confirmed / In Progress' : 'Quotation Stage';
-
       job = new FabricationJob({
         jobId,
         jobTitle: lead.interestedService || lead.quotation?.scope || `${client.clientName} - Fabrication Work`,
@@ -288,7 +315,7 @@ export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
         clientPhone: client.phone,
         clientEmail: client.email || '',
         siteAddress: client.address || lead.city || '',
-        status: jobStatus,
+        status: 'Confirmed / In Progress',
         startDate: lead.quotation?.date || lead.leadsReceivedDate || new Date(),
         quotationItems: mappedQuotationItems,
         quotationDiscount: lead.quotation?.discount || { type: 'fixed', value: 0, amount: 0 },
@@ -323,8 +350,7 @@ export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
         job.jobTitle = lead.interestedService;
         needsSave = true;
       }
-      const isLeadConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
-      if (isLeadConfirmed && job.status === 'Quotation Stage') {
+      if (job.status === 'Quotation Stage') {
         job.status = 'Confirmed / In Progress';
         needsSave = true;
       }
@@ -427,7 +453,7 @@ export const syncClientChangesToLeadsAndWorkspace = async (client) => {
 };
 
 /**
- * Auto-syncs any confirmed client leads and any leads with quotations so they appear in Workspace in MongoDB
+ * Auto-syncs ONLY confirmed client leads so they appear in Workspace and Clients Directory in MongoDB
  */
 export const syncAllConfirmedLeadsToClients = async () => {
   try {
@@ -450,27 +476,9 @@ export const syncAllConfirmedLeadsToClients = async () => {
       }
     }
 
-    // Also sync any leads that have quotation items added so they appear in Workspace under Quotation Stage
-    const quotationLeads = await ClientLead.find({
-      'quotation.items.0': { $exists: true },
-      status: { $not: { $regex: '^(confirm|confirmed|converted)$', $options: 'i' } }
-    });
-
-    for (const lead of (quotationLeads || [])) {
-      const client = await syncLeadToClient(lead, lead.createdBy);
-      if (client) {
-        if (!lead.convertedToClient || String(lead.convertedToClient) !== String(client._id)) {
-          lead.convertedToClient = client._id;
-          await lead.save();
-        }
-        await syncLeadQuotationToJob(lead, client, lead.createdBy);
-        syncedCount++;
-      }
-    }
-
     return syncedCount;
   } catch (err) {
-    console.warn('Auto-sync confirmed leads and quotations warning:', err.message);
+    console.warn('Auto-sync confirmed leads warning:', err.message);
     return 0;
   }
 };
