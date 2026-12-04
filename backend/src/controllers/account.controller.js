@@ -32,6 +32,15 @@ const DEFAULT_CATEGORIES = [
 ];
 
 /**
+ * Checks whether a purchase expense represents unpaid/pending supplier credit.
+ * Settled Credit/Pay Later bills (status === 'APPROVED') must count as paid cost.
+ */
+const isUnsettledPurchaseCredit = (e) => (
+  (/credit/i.test(e.paymentMode || '') && e.status !== 'APPROVED') ||
+  e.status === 'PENDING'
+);
+
+/**
  * Auto-seed default master expense categories if none exist
  */
 const seedDefaultCategoriesIfNeeded = async () => {
@@ -1280,7 +1289,7 @@ export const getDailyReport = async (req, res) => {
     const isSalary = (e) => e.type === 'Salary' || String(e.categoryName || '').toLowerCase() === 'salary';
 
     const expensePurchaseTotal = expenses.filter(e => !isOwnerDrawing(e) && isPur(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
-    const purchaseCreditExpenses = expenses.filter(e => !isOwnerDrawing(e) && isPur(e) && (/credit/i.test(e.paymentMode || '') || e.status === 'PENDING')).reduce((sum, e) => sum + (e.amount || 0), 0);
+    const purchaseCreditExpenses = expenses.filter(e => !isOwnerDrawing(e) && isPur(e) && isUnsettledPurchaseCredit(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
     const directCreditTotal = (supplierCredits || []).reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
     const vendorOpeningCreditTotal = 0;
     const totalVendorCredit = directCreditTotal + vendorOpeningCreditTotal + purchaseCreditExpenses;
@@ -1400,7 +1409,7 @@ export const getMonthlyReport = async (req, res) => {
     const isSalary = (e) => e.type === 'Salary' || String(e.categoryName || '').toLowerCase() === 'salary';
 
     const expensePurchaseTotal = expenses.filter(e => !isOwnerDrawing(e) && isPur(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
-    const purchaseCreditExpenses = expenses.filter(e => !isOwnerDrawing(e) && isPur(e) && (/credit/i.test(e.paymentMode || '') || e.status === 'PENDING')).reduce((sum, e) => sum + (e.amount || 0), 0);
+    const purchaseCreditExpenses = expenses.filter(e => !isOwnerDrawing(e) && isPur(e) && isUnsettledPurchaseCredit(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
     const directCreditTotal = (supplierCredits || []).reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
     const vendorOpeningCreditTotal = 0;
     const totalVendorCredit = directCreditTotal + vendorOpeningCreditTotal + purchaseCreditExpenses;
@@ -1587,7 +1596,7 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
       const amt = Number(e.amount) || 0;
       if (isPur(e)) {
         m.grossPurchases += amt;
-        if (/credit/i.test(e.paymentMode || '') || (e.isPurchase && e.status === 'PENDING')) {
+        if (isUnsettledPurchaseCredit(e)) {
           m.supplierCredits += amt;
         }
       } else if (isSalary(e)) {
@@ -1902,7 +1911,7 @@ export const getTotalReport = async (req, res) => {
 
     // 5. Operating Outflows & Profits (Credit value minused from total expenses)
     const purchaseCreditTotal = purchaseExpenses
-      .filter(e => /credit/i.test(e.paymentMode || '') || e.status === 'PENDING')
+      .filter(isUnsettledPurchaseCredit)
       .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
     const directCreditTotal = supplierCredits.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
     const vendorOpeningCreditTotal = 0;
@@ -4030,7 +4039,7 @@ export const getPartnerShareSummary = async (req, res) => {
     const isSal = (e) => e.type === 'Salary' || String(e.categoryName || '').toLowerCase() === 'salary';
 
     const purchaseCreditExpenses = allExpenses
-      .filter(e => !isOwnerDrawing(e) && isPur(e) && (/credit/i.test(e.paymentMode || '') || e.status === 'PENDING'))
+      .filter(e => !isOwnerDrawing(e) && isPur(e) && isUnsettledPurchaseCredit(e))
       .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
     const directCreditTotal = (allSupplierCredits || []).reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
     const vendorOpeningCreditTotal = 0;
