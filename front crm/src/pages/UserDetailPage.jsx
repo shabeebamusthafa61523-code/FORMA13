@@ -31,6 +31,7 @@ const UserDetailPage = () => {
   const [previewImageSrc, setPreviewImageSrc] = useState(null);
   const [designations, setDesignations] = useState([]);
   const [departments, setDepartments] = useState([]);
+  const [pendingAdvance, setPendingAdvance] = useState(0);
 
   const getAuthHeaders = useCallback(() => {
     const rawToken = localStorage.getItem('token');
@@ -91,11 +92,27 @@ const UserDetailPage = () => {
     }
   }, [getAuthHeaders]);
 
+  const fetchPendingAdvance = useCallback(async () => {
+    if (!userId) return;
+    try {
+      const res = await fetch(`${API_BASE}/v1/accounts/employee-advances/pending?employeeId=${encodeURIComponent(userId)}`, {
+        headers: getAuthHeaders()
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setPendingAdvance(Number(data?.data?.pendingBalance || 0));
+      }
+    } catch (e) {
+      console.error(e);
+    }
+  }, [userId, getAuthHeaders]);
+
   useEffect(() => {
     fetchUserDetails();
     fetchDesignations();
     fetchDepartments();
-  }, [fetchUserDetails, fetchDesignations, fetchDepartments]);
+    fetchPendingAdvance();
+  }, [fetchUserDetails, fetchDesignations, fetchDepartments, fetchPendingAdvance]);
 
   const designationMap = useMemo(() => {
     return new Map(designations.map(designation => [String(designation.id), designation.name]));
@@ -243,6 +260,18 @@ const UserDetailPage = () => {
                     <span className="font-mono text-xs font-bold text-indigo-600 dark:text-indigo-400 bg-indigo-50 dark:bg-indigo-950/40 px-2 py-0.5 rounded">
                       ID: {user.employeeId}
                     </span>
+                  </>
+                )}
+                {pendingAdvance > 0 && (
+                  <>
+                    <span>•</span>
+                    <button
+                      type="button"
+                      onClick={() => navigate(`/employee-advances?employeeKey=user:${user._id || userId}`)}
+                      className="text-xs font-bold text-amber-700 dark:text-amber-300 bg-amber-100 dark:bg-amber-900/40 hover:bg-amber-200 px-2.5 py-0.5 rounded-lg transition cursor-pointer"
+                    >
+                      Pending Advance: ₹{pendingAdvance.toLocaleString('en-IN')}
+                    </button>
                   </>
                 )}
               </div>

@@ -27,6 +27,7 @@ const ALL_SIDEBAR_ITEMS = [
 
   // --- PEOPLE & HR ---
   { label: 'Employees', path: '/users', category: 'People & HR', desc: 'Employee & user account management' },
+  { label: 'Employee Advances', path: '/employee-advances', category: 'People & HR', desc: 'Dedicated employee advance payments & wage recovery tracking' },
   { label: 'Sidebar Permissions', path: '/sidebar-permissions', category: 'People & HR', desc: 'Custom user menu permission configuration' },
 
   // --- SALES & CRM ---

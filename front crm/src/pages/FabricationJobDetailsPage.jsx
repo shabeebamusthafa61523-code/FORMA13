@@ -20,6 +20,7 @@ import {
   addDailyWage,
   updateDailyWage,
   deleteDailyWage,
+  getPendingEmployeeAdvance,
   addWageCredit,
   deleteWageCredit,
   addPurchaseExpense,
@@ -567,8 +568,10 @@ const FabricationJobDetailsPage = () => {
     overtimeHours: 0,
     overtimeRate: 100,
     totalWage: 800,
+    advanceDeducted: 0,
     notes: ''
   });
+  const [pendingAdvanceBalance, setPendingAdvanceBalance] = useState(0);
 
   // 3. Purchases & Expenses Form
   const [expenseForm, setExpenseForm] = useState({
@@ -700,12 +703,16 @@ const FabricationJobDetailsPage = () => {
     const r = parseFloat(dailyRate) || 0;
     const oth = parseFloat(overtimeHours) || 0;
     const otr = parseFloat(overtimeRate) || 0;
+    const newTotal = Math.round((r + (oth * otr)) * 100) / 100;
     setWageForm(prev => ({
       ...prev,
       dailyRate,
       overtimeHours,
       overtimeRate,
-      totalWage: Math.round((r + (oth * otr)) * 100) / 100
+      totalWage: newTotal,
+      advanceDeducted: editingWage
+        ? Math.min(newTotal, pendingAdvanceBalance, Number(prev.advanceDeducted || 0))
+        : Math.min(newTotal, pendingAdvanceBalance)
     }));
   };
 
@@ -945,19 +952,47 @@ const FabricationJobDetailsPage = () => {
   };
 
   // ================= 2. DAILY WAGES HANDLERS =================
+  const loadPendingAdvanceForWage = async ({ employeeId, employeeName, totalWage, excludeDailyWageId = null, preserveExisting = null }) => {
+    if (!employeeId && !String(employeeName || '').trim()) {
+      setPendingAdvanceBalance(0);
+      setWageForm(prev => ({ ...prev, advanceDeducted: 0 }));
+      return;
+    }
+    try {
+      const res = await getPendingEmployeeAdvance({ employeeId, employeeName, excludeDailyWageId });
+      const bal = Number(res?.data?.pendingBalance || 0);
+      setPendingAdvanceBalance(bal);
+      setWageForm(prev => ({
+        ...prev,
+        advanceDeducted: preserveExisting !== null
+          ? Math.min(bal, Number(totalWage || 0), Math.max(0, Number(preserveExisting || 0)))
+          : Math.min(bal, Number(totalWage ?? prev.totalWage ?? 0))
+      }));
+    } catch {
+      setPendingAdvanceBalance(0);
+    }
+  };
+
   const handleEmployeeDropdownSelect = (e) => {
     const empId = e.target.value;
     if (!empId) {
-      setWageForm(prev => ({ ...prev, employee: '', employeeName: '' }));
+      setWageForm(prev => ({ ...prev, employee: '', employeeName: '', advanceDeducted: 0 }));
+      setPendingAdvanceBalance(0);
       return;
     }
     const emp = employees.find(u => (u._id || u.id) === empId);
     if (emp) {
+      const empName = emp.name || emp.username || 'Employee';
       setWageForm(prev => ({
         ...prev,
         employee: empId,
-        employeeName: emp.name || emp.username || 'Employee'
+        employeeName: empName
       }));
+      loadPendingAdvanceForWage({
+        employeeId: empId,
+        employeeName: empName,
+        totalWage: wageForm.totalWage
+      });
     }
   };
 
@@ -982,6 +1017,7 @@ const FabricationJobDetailsPage = () => {
         setJob(res.data);
         setIsWageModalOpen(false);
         setEditingWage(null);
+        setPendingAdvanceBalance(0);
         setWageForm({
           date: new Date().toISOString().split('T')[0],
           employee: '',
@@ -992,6 +1028,7 @@ const FabricationJobDetailsPage = () => {
           overtimeHours: 0,
           overtimeRate: 100,
           totalWage: 800,
+          advanceDeducted: 0,
           notes: ''
         });
       }
@@ -1002,19 +1039,30 @@ const FabricationJobDetailsPage = () => {
 
   const openEditWageModal = (wage) => {
     setEditingWage(wage);
+    const empId = wage.employee?._id || wage.employee || '';
+    const empName = wage.employeeName || '';
+    const existingDed = Number(wage.advanceDeducted || 0);
     setWageForm({
       date: wage.date ? new Date(wage.date).toISOString().split('T')[0] : new Date().toISOString().split('T')[0],
-      employee: wage.employee?._id || wage.employee || '',
-      employeeName: wage.employeeName || '',
+      employee: empId,
+      employeeName: empName,
       workDescription: wage.workDescription || '',
       shiftType: wage.shiftType || 'Full Day',
       dailyRate: wage.dailyRate ?? 0,
       overtimeHours: wage.overtimeHours ?? 0,
       overtimeRate: wage.overtimeRate ?? 0,
       totalWage: wage.totalWage ?? 0,
+      advanceDeducted: existingDed,
       notes: wage.notes || ''
     });
     setIsWageModalOpen(true);
+    loadPendingAdvanceForWage({
+      employeeId: empId,
+      employeeName: empName,
+      totalWage: wage.totalWage ?? 0,
+      excludeDailyWageId: wage._id,
+      preserveExisting: existingDed
+    });
   };
 
   const promptDeleteWage = (wage) => {
@@ -3498,6 +3546,37 @@ const FabricationJobDetailsPage = () => {
               </button>
             </div>
           </div>
+
+          {(pendingAdvanceBalance > 0 || Number(wageForm.advanceDeducted || 0) > 0) && (
+            <div className="flex flex-wrap items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-xs">
+              <div className="flex items-center gap-2 text-amber-900 dark:text-amber-200">
+                <span className="font-bold">Pending Advance: {formatCurrency(pendingAdvanceBalance)}</span>
+                <span className="text-amber-600">•</span>
+                <span>Gross: {formatCurrency(wageForm.totalWage)}</span>
+              </div>
+              <div className="flex flex-wrap items-center gap-3">
+                <label className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                  <span>Deduct from Advance (₹):</span>
+                  <input
+                    type="number"
+                    min="0"
+                    max={Math.min(Number(wageForm.totalWage || 0), pendingAdvanceBalance)}
+                    step="0.01"
+                    value={wageForm.advanceDeducted}
+                    onChange={(e) => {
+                      const raw = Math.max(0, Number(e.target.value) || 0);
+                      const capped = Math.min(Number(wageForm.totalWage || 0), pendingAdvanceBalance, raw);
+                      setWageForm(prev => ({ ...prev, advanceDeducted: capped }));
+                    }}
+                    className="w-24 px-2 py-1 rounded-lg border border-amber-300 bg-white dark:bg-slate-900 text-xs font-bold text-slate-900 dark:text-white"
+                  />
+                </label>
+                <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                  Net Cash Paid (P&amp;L): {formatCurrency(Math.max(0, Number(wageForm.totalWage || 0) - Number(wageForm.advanceDeducted || 0)))}
+                </span>
+              </div>
+            </div>
+          )}
         </form>
 
         {/* WAGES TABLE */}
@@ -3572,7 +3651,12 @@ const FabricationJobDetailsPage = () => {
                             )}
                           </td>
                           <td className="py-3 px-4 text-right font-bold text-slate-900 dark:text-white">
-                            {formatCurrency(wage.totalWage)}
+                            <div>{formatCurrency(wage.totalWage)}</div>
+                            {Number(wage.advanceDeducted || 0) > 0 && (
+                              <div className="text-[10.5px] font-semibold text-amber-600 dark:text-amber-400 mt-0.5">
+                                Adv Ded: −{formatCurrency(wage.advanceDeducted)} • Net: {formatCurrency(wage.netPayable ?? Math.max(0, Number(wage.totalWage || 0) - Number(wage.advanceDeducted || 0)))}
+                              </div>
+                            )}
                           </td>
                           <td className="py-3 px-4 text-center">
                             <div className="flex items-center justify-center gap-1.5">
@@ -4585,6 +4669,15 @@ const FabricationJobDetailsPage = () => {
                   placeholder="Or enter employee / welder name directly"
                   value={wageForm.employeeName}
                   onChange={(e) => setWageForm({ ...wageForm, employeeName: e.target.value })}
+                  onBlur={() => {
+                    if (!wageForm.employee && wageForm.employeeName.trim()) {
+                      loadPendingAdvanceForWage({
+                        employeeName: wageForm.employeeName.trim(),
+                        totalWage: wageForm.totalWage,
+                        excludeDailyWageId: editingWage?._id || null
+                      });
+                    }
+                  }}
                   className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500"
                 />
               </div>
@@ -4633,13 +4726,43 @@ const FabricationJobDetailsPage = () => {
                 </div>
               </div>
 
-              <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 rounded-xl flex items-center justify-between">
-                <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-300">
-                  Total Wage Payout:
-                </span>
-                <span className="text-base font-bold text-indigo-700 dark:text-indigo-400 font-mono">
-                  {formatCurrency(wageForm.totalWage)}
-                </span>
+              <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 rounded-xl space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-indigo-900 dark:text-indigo-300">
+                    Total Gross Wage:
+                  </span>
+                  <span className="text-base font-bold text-indigo-700 dark:text-indigo-400 font-mono">
+                    {formatCurrency(wageForm.totalWage)}
+                  </span>
+                </div>
+                {(pendingAdvanceBalance > 0 || Number(wageForm.advanceDeducted || 0) > 0) && (
+                  <div className="pt-2 border-t border-indigo-200/70 dark:border-indigo-800 space-y-1.5 text-xs">
+                    <div className="flex items-center justify-between text-amber-700 dark:text-amber-300">
+                      <span>Available Advance Balance:</span>
+                      <span className="font-bold">{formatCurrency(pendingAdvanceBalance)}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-semibold text-slate-700 dark:text-slate-300">Deduct from Advance (₹):</label>
+                      <input
+                        type="number"
+                        min="0"
+                        max={Math.min(Number(wageForm.totalWage || 0), pendingAdvanceBalance)}
+                        step="0.01"
+                        value={wageForm.advanceDeducted}
+                        onChange={(e) => {
+                          const raw = Math.max(0, Number(e.target.value) || 0);
+                          const capped = Math.min(Number(wageForm.totalWage || 0), pendingAdvanceBalance, raw);
+                          setWageForm(prev => ({ ...prev, advanceDeducted: capped }));
+                        }}
+                        className="w-28 px-2.5 py-1 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-slate-700 rounded-lg text-xs font-bold text-right"
+                      />
+                    </div>
+                    <div className="flex items-center justify-between font-bold text-emerald-700 dark:text-emerald-400">
+                      <span>Net Cash Paid (P&amp;L Outflow):</span>
+                      <span>{formatCurrency(Math.max(0, Number(wageForm.totalWage || 0) - Number(wageForm.advanceDeducted || 0)))}</span>
+                    </div>
+                  </div>
+                )}
               </div>
 
               <div className="flex items-center justify-end gap-3 pt-3 border-t border-slate-200 dark:border-slate-800">

@@ -4,6 +4,8 @@ import Expense from '../models/expense.model.js';
 import SalaryPayment from '../models/salaryPayment.model.js';
 import ExpenseCategory from '../models/expenseCategory.model.js';
 import FabricationJob from '../models/fabricationJob.model.js';
+import EmployeeAdvance from '../models/employeeAdvance.model.js';
+import { deleteAdvanceRecoveryByWageId } from './employeeAdvance.service.js';
 
 /**
  * Normalizes payment mode from Fabrication to Accounts accepted values
@@ -219,10 +221,12 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
 
   try {
     const totalWage = Number(wage.totalWage || 0);
+    const advanceDeducted = Math.min(totalWage, Math.max(0, Number(wage.advanceDeducted || 0)));
+    const netPayable = Math.max(0, Math.round((totalWage - advanceDeducted) * 100) / 100);
     const wageDate = wage.date ? new Date(wage.date) : new Date();
     const resolvedMonth = wageDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
 
-    // 1. Sync to SalaryPayment collection
+    // 1. Sync to SalaryPayment collection (uses netPayable so advance is not double-counted in P&L)
     let salaryRecord = await SalaryPayment.findOne({
       'syncSource.module': 'Fabrication',
       'syncSource.fabricationItemId': wage._id
@@ -233,12 +237,15 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
       employeeName: wage.employeeName || 'Fabrication Worker',
       month: resolvedMonth,
       basicSalary: Number(wage.dailyRate || totalWage),
-      paidAmount: totalWage,
+      totalEarnings: totalWage,
+      advanceSalary: advanceDeducted,
+      totalDeductions: advanceDeducted,
+      paidAmount: netPayable,
       paymentDate: wageDate,
       paymentMode: 'Cash',
       department: 'Fabrication',
       designation: wage.shiftType ? `Fabrication Worker - ${wage.shiftType}` : 'Fabrication Worker',
-      remarks: `Job: ${job.jobId} - ${wage.workDescription || ''}${wage.overtimeHours ? ` (OT: ${wage.overtimeHours} hrs)` : ''}`.trim(),
+      remarks: `Job: ${job.jobId} - ${wage.workDescription || ''}${wage.overtimeHours ? ` (OT: ${wage.overtimeHours} hrs)` : ''}${advanceDeducted > 0 ? ` [Adv Deducted: ₹${advanceDeducted}]` : ''}`.trim(),
       status: 'COMPLETED',
       syncSource: {
         module: 'Fabrication',
@@ -255,40 +262,46 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
       salaryRecord = await SalaryPayment.create(salaryData);
     }
 
-    // 2. Sync to Expense collection under "Salary" Category for Day Book / P&L
-    let salaryCategory = await ExpenseCategory.findOne({ name: { $regex: /^Salary$/i } });
-
+    // 2. Sync to Expense collection under "Salary" Category for Day Book / Monthly P&L
+    // Only create/keep Expense when netPayable > 0 so advance-covered wages do not double-deduct P&L
     let expenseRecord = await Expense.findOne({
       'syncSource.module': 'Fabrication',
       'syncSource.fabricationItemId': wage._id
     });
 
-    const expenseData = {
-      date: wageDate,
-      category: salaryCategory ? salaryCategory._id : null,
-      categoryName: 'Salary',
-      isPurchase: false,
-      type: 'Salary',
-      amount: totalWage,
-      totalAmount: totalWage,
-      paymentMode: 'Cash',
-      paidTo: wage.employeeName || 'Fabrication Worker',
-      description: `Daily Wage: ${wage.employeeName} [${job.jobId}] - ${wage.workDescription || wage.shiftType || 'Work'}`.trim(),
-      salaryPaymentId: salaryRecord._id,
-      status: 'APPROVED',
-      syncSource: {
-        module: 'Fabrication',
-        fabricationJobId: job.jobId,
-        fabricationItemId: wage._id,
-        isAutoSynced: true
-      }
-    };
+    if (netPayable > 0) {
+      let salaryCategory = await ExpenseCategory.findOne({ name: { $regex: /^Salary$/i } });
 
-    if (expenseRecord) {
-      Object.assign(expenseRecord, expenseData);
-      await expenseRecord.save();
-    } else {
-      expenseRecord = await Expense.create(expenseData);
+      const expenseData = {
+        date: wageDate,
+        category: salaryCategory ? salaryCategory._id : null,
+        categoryName: 'Salary',
+        isPurchase: false,
+        type: 'Salary',
+        amount: netPayable,
+        totalAmount: netPayable,
+        paymentMode: 'Cash',
+        paidTo: wage.employeeName || 'Fabrication Worker',
+        description: `Daily Wage: ${wage.employeeName} [${job.jobId}] - ${wage.workDescription || wage.shiftType || 'Work'}${advanceDeducted > 0 ? ` (Net after ₹${advanceDeducted} adv deduction)` : ''}`.trim(),
+        salaryPaymentId: salaryRecord._id,
+        status: 'APPROVED',
+        syncSource: {
+          module: 'Fabrication',
+          fabricationJobId: job.jobId,
+          fabricationItemId: wage._id,
+          isAutoSynced: true
+        }
+      };
+
+      if (expenseRecord) {
+        Object.assign(expenseRecord, expenseData);
+        await expenseRecord.save();
+      } else {
+        expenseRecord = await Expense.create(expenseData);
+      }
+    } else if (expenseRecord) {
+      await Expense.findByIdAndDelete(expenseRecord._id);
+      expenseRecord = null;
     }
 
     return { salaryRecord, expenseRecord };
@@ -311,6 +324,7 @@ export const deleteWageFromSalaryAndExpense = async (wageId) => {
       'syncSource.module': 'Fabrication',
       'syncSource.fabricationItemId': wageId
     });
+    await deleteAdvanceRecoveryByWageId(wageId);
   } catch (error) {
     console.error(`[FabricationAccountsSync] Error deleting salary/expense for wage ${wageId}:`, error);
   }
@@ -332,6 +346,10 @@ export const deleteEntireJobFinancials = async (jobId) => {
     await SalaryPayment.deleteMany({
       'syncSource.module': 'Fabrication',
       'syncSource.fabricationJobId': jobId
+    });
+    await EmployeeAdvance.deleteMany({
+      fabricationJobId: jobId,
+      type: 'ADVANCE_RECOVERED'
     });
     console.log(`[FabricationAccountsSync] Cleaned up all accounts records for job ${jobId}`);
   } catch (error) {

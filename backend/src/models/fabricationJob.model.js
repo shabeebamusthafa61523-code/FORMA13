@@ -41,6 +41,8 @@ const dailyWageSchema = new mongoose.Schema({
   overtimeHours: { type: Number, default: 0, min: 0 },
   overtimeRate: { type: Number, default: 0, min: 0 },
   totalWage: { type: Number, required: true, default: 0, min: 0 },
+  advanceDeducted: { type: Number, default: 0, min: 0 },
+  netPayable: { type: Number, default: 0, min: 0 },
   notes: { type: String, default: '', trim: true }
 }, { _id: true, timestamps: true });
 

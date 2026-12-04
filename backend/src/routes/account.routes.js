@@ -70,6 +70,14 @@ import {
   getLiquidPositionSetting,
   updateLiquidPositionSetting
 } from '../controllers/account.controller.js';
+import {
+  getEmployeeAdvances,
+  getPendingEmployeeAdvance,
+  createEmployeeAdvance,
+  recordDirectAdvanceRepayment,
+  updateEmployeeAdvance,
+  deleteEmployeeAdvance
+} from '../controllers/employeeAdvance.controller.js';
 import protectRoute from '../middleware/auth.middleware.js';
 import upload from '../middleware/upload.middleware.js';
 
@@ -154,6 +162,14 @@ router.put('/salary-payments/approve-all', approveAllSalaryPayments);
 router.put('/salary-payments/:id/action', approveOrRejectSalaryPayment);
 router.put('/salary-payments/:id', updateSalaryPayment);
 router.delete('/salary-payments/:id', deleteSalaryPayment);
+
+// ── Employee Advance Payments Routes ──
+router.get('/employee-advances', getEmployeeAdvances);
+router.get('/employee-advances/pending', getPendingEmployeeAdvance);
+router.post('/employee-advances', createEmployeeAdvance);
+router.post('/employee-advances/repay', recordDirectAdvanceRepayment);
+router.put('/employee-advances/:id', updateEmployeeAdvance);
+router.delete('/employee-advances/:id', deleteEmployeeAdvance);
 
 // ── Cash Book Routes ──
 router.get('/cash-book', getCashBook);

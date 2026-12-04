@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo, useCallback } from "react";
+import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   Clock, 
@@ -127,11 +128,11 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
   // Cash & Bank in Hand Setting State
   const { showToast } = useToast();
   const [isCashModalOpen, setIsCashModalOpen] = useState(false);
-  const [editingCashAmount, setEditingCashAmount] = useState('63100');
+  const [editingCashAmount, setEditingCashAmount] = useState('');
   const [savingCash, setSavingCash] = useState(false);
 
   const [isBankModalOpen, setIsBankModalOpen] = useState(false);
-  const [editingBankAmount, setEditingBankAmount] = useState('71447');
+  const [editingBankAmount, setEditingBankAmount] = useState('');
   const [savingBank, setSavingBank] = useState(false);
 
   const navigate = useNavigate();
@@ -491,9 +492,13 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
         const totalLedgerCount = rawIncomes.length + rawExpenses.length + rawSalaries.length;
         const netLedgerBalance = totalIncomeVal - totalAllMovement;
 
-        // 13. LIQUID POSITION (CURRENT PHYSICAL CASH IN HAND / CASH BALANCE)
-        let currentCashInHand = 63100;
-        let currentBankInHand = 71447;
+        // 13. LIQUID POSITION (CASH IN HAND) & CASH IN BANK / UPI (SUM = RETAINED PROFIT AFTER DRAWINGS)
+        const retainedSurplusVal = totalReportData?.retainedSurplus !== undefined
+          ? Number(totalReportData.retainedSurplus)
+          : (netProfitVal - totalOwnerDrawingsVal);
+
+        let currentCashInHand = 0;
+        let currentBankInHand = retainedSurplusVal;
         if (liquidSettingRes && liquidSettingRes.ok) {
           const lData = await liquidSettingRes.json().catch(() => null);
           if (lData) {
@@ -504,9 +509,12 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
             }
             if (typeof lData.bankAmount === 'number' && !isNaN(lData.bankAmount)) {
               currentBankInHand = lData.bankAmount;
+            } else {
+              currentBankInHand = Math.round((retainedSurplusVal - currentCashInHand) * 100) / 100;
             }
           }
         }
+        const totalLiquidPool = Math.round((currentCashInHand + currentBankInHand) * 100) / 100;
         setEditingCashAmount(String(currentCashInHand));
         setEditingBankAmount(String(currentBankInHand));
 
@@ -518,18 +526,14 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
           if (cashData && cashData.success && cashData.summary) {
             cashInflow = cashData.summary.totalIncome || 0;
             const cashIncomeList = (cashData.data || []).filter(d => d.entryType === 'INCOME');
-            cashCount = cashIncomeList.length || 3;
+            cashCount = cashIncomeList.length;
           }
-        }
-        if (cashInflow === 0) {
-          cashInflow = currentCashInHand;
-          cashCount = 3;
         }
 
         const cashClosing = currentCashInHand;
-        const cashFormatted = formatINR(cashClosing);
+        const cashFormatted = (cashClosing < 0 ? '-' : '') + formatINR(Math.abs(cashClosing));
 
-        // 14. UPI / BANK AMOUNT & BALANCE IN HAND
+        // 14. CASH IN BANK / UPI (AUTO-BALANCED TO RETAINED SURPLUS)
         let upiBankInflow = 0;
         let upiBankOutflow = 0;
         let upiBankCount = 0;
@@ -545,7 +549,7 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
         }
 
         const upiBankClosing = currentBankInHand;
-        const upiBankFormatted = formatINR(upiBankClosing);
+        const upiBankFormatted = (upiBankClosing < 0 ? '-' : '') + formatINR(Math.abs(upiBankClosing));
 
         setFinancialMetrics({
           capital: {
@@ -644,7 +648,7 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
             inflow: cashInflow,
             count: cashCount,
             formatted: cashFormatted,
-            subtext: `Physical Cash: ${formatINR(currentCashInHand)} • Total Liquid: ${formatINR(currentCashInHand + currentBankInHand)}`
+            subtext: `Liquid Position • Retained Surplus: ${(totalLiquidPool < 0 ? '-' : '') + formatINR(Math.abs(totalLiquidPool))}`
           },
           upiBankAmount: {
             amount: upiBankClosing,
@@ -652,7 +656,7 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
             outflow: upiBankOutflow,
             count: upiBankCount,
             formatted: upiBankFormatted,
-            subtext: `In Hand UPI / Bank • Total Liquid: ${formatINR(currentCashInHand + currentBankInHand)}`
+            subtext: `Cash in Bank / UPI • Sum: ${(totalLiquidPool < 0 ? '-' : '') + formatINR(Math.abs(totalLiquidPool))}`
           }
         });
 
@@ -711,72 +715,84 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
     }
   };
 
-  const handleSaveCashInHand = async (e) => {
-    e?.preventDefault();
-    const val = Number(editingCashAmount);
-    if (isNaN(val) || val < 0) {
-      showToast('Please enter a valid cash amount', 'warning');
+  const saveLiquidSetting = async ({ type, rawValue, setSaving, closeModal, successLabel }) => {
+    const val = Number(rawValue);
+    if (rawValue === '' || isNaN(val)) {
+      showToast('Please enter a valid amount', 'warning');
       return;
     }
-    setSavingCash(true);
+    setSaving(true);
     try {
+      const payload = type === 'bank'
+        ? { type: 'bank', bankAmount: val }
+        : { type: 'cash', cashAmount: val };
+
       const res = await fetch(`${API_BASE}/v1/accounts/liquid-position-setting`, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${localStorage.getItem('token')?.replace(/"/g, '') || sessionStorage.getItem('token')?.replace(/"/g, '')}`
+          ...getAuthHeaders(),
+          'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ type: 'cash', cashAmount: val })
+        body: JSON.stringify(payload)
       });
       const data = await res.json();
       if (res.ok && data.success) {
-        showToast(`Current Cash in Hand set to ${formatINR(val)}!`, 'success');
-        setIsCashModalOpen(false);
-        if (user?.user_id) {
-          fetchData(user.user_id, isAdmin);
-        }
+        const nextCash = Number(data.cashAmount ?? 0);
+        const nextBank = Number(data.bankAmount ?? 0);
+        const nextPool = Number(data.totalLiquid ?? (nextCash + nextBank));
+        const fmt = (n) => (n < 0 ? '-' : '') + formatINR(Math.abs(n));
+
+        setEditingCashAmount(String(nextCash));
+        setEditingBankAmount(String(nextBank));
+        setFinancialMetrics(prev => ({
+          ...prev,
+          liquidPosition: {
+            ...prev.liquidPosition,
+            amount: nextCash,
+            formatted: fmt(nextCash),
+            subtext: `Liquid Position • Retained Surplus: ${fmt(nextPool)}`
+          },
+          upiBankAmount: {
+            ...prev.upiBankAmount,
+            amount: nextBank,
+            formatted: fmt(nextBank),
+            subtext: `Cash in Bank / UPI • Sum: ${fmt(nextPool)}`
+          }
+        }));
+
+        showToast(`${successLabel} set to ${fmt(val)}!`, 'success');
+        closeModal(false);
+        fetchData(user?.user_id || 'current', isAdmin);
       } else {
-        showToast(data.message || 'Failed to update cash in hand', 'error');
+        showToast(data.message || 'Failed to update balance', 'error');
       }
     } catch (err) {
-      showToast('Error updating cash in hand', 'error');
+      showToast('Error updating liquid balance', 'error');
     } finally {
-      setSavingCash(false);
+      setSaving(false);
     }
   };
 
-  const handleSaveBankInHand = async (e) => {
+  const handleSaveCashInHand = (e) => {
     e?.preventDefault();
-    const val = Number(editingBankAmount);
-    if (isNaN(val) || val < 0) {
-      showToast('Please enter a valid UPI / Bank balance', 'warning');
-      return;
-    }
-    setSavingBank(true);
-    try {
-      const res = await fetch(`${API_BASE}/v1/accounts/liquid-position-setting`, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          Authorization: `Bearer ${localStorage.getItem('token')?.replace(/"/g, '') || sessionStorage.getItem('token')?.replace(/"/g, '')}`
-        },
-        body: JSON.stringify({ type: 'bank', bankAmount: val })
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        showToast(`Current UPI / Bank balance in hand set to ${formatINR(val)}!`, 'success');
-        setIsBankModalOpen(false);
-        if (user?.user_id) {
-          fetchData(user.user_id, isAdmin);
-        }
-      } else {
-        showToast(data.message || 'Failed to update UPI / Bank in hand', 'error');
-      }
-    } catch (err) {
-      showToast('Error updating UPI / Bank in hand', 'error');
-    } finally {
-      setSavingBank(false);
-    }
+    return saveLiquidSetting({
+      type: 'cash',
+      rawValue: editingCashAmount,
+      setSaving: setSavingCash,
+      closeModal: setIsCashModalOpen,
+      successLabel: 'Cash in Hand'
+    });
+  };
+
+  const handleSaveBankInHand = (e) => {
+    e?.preventDefault();
+    return saveLiquidSetting({
+      type: 'bank',
+      rawValue: editingBankAmount,
+      setSaving: setSavingBank,
+      closeModal: setIsBankModalOpen,
+      successLabel: 'Cash in Bank / UPI'
+    });
   };
 
   useEffect(() => {
@@ -1864,38 +1880,38 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
           />
 
 
-          {/* 12. LIQUID POSITION (CASH IN HAND) */}
+          {/* 12. CASH IN HAND (LIQUID POSITION) */}
           <StatCard
-            label="Liquid Position"
-            badge={`${financialMetrics.liquidPosition?.count || 3} Cash`}
-            value={financialMetrics.liquidPosition?.formatted || "₹63,100"}
+            label="Cash in Hand"
+            badge="Physical Cash"
+            value={financialMetrics.liquidPosition?.formatted || "₹0"}
             icon={Coins}
-            color={financialMetrics.liquidPosition?.amount >= 0 ? "text-teal-600 dark:text-teal-400" : "text-amber-600 dark:text-amber-400"}
-            subtext={financialMetrics.liquidPosition?.subtext || "Physical Cash in Hand"}
+            color={(financialMetrics.liquidPosition?.amount ?? 0) >= 0 ? "text-teal-600 dark:text-teal-400" : "text-rose-600 dark:text-rose-400"}
+            subtext={financialMetrics.liquidPosition?.subtext || "Liquid Position"}
             onClick={() => navigate('/accounts/cash-book?mode=Cash')}
             actionIcon={Pencil}
             onAction={() => {
-              setEditingCashAmount(String(financialMetrics.liquidPosition?.amount || 63100));
+              setEditingCashAmount(String(financialMetrics.liquidPosition?.amount ?? 0));
               setIsCashModalOpen(true);
             }}
             actionTitle="Edit Cash in Hand"
           />
 
-          {/* 12B. UPI/BANK IN HAND */}
+          {/* 12B. CASH IN BANK / UPI */}
           <StatCard
-            label="UPI/Bank in Hand"
-            badge="Online Balance"
-            value={financialMetrics.upiBankAmount?.formatted || "₹71,447"}
+            label="Cash in Bank / UPI"
+            badge="Bank & UPI"
+            value={financialMetrics.upiBankAmount?.formatted || "₹0"}
             icon={Landmark}
-            color={financialMetrics.upiBankAmount?.amount >= 0 ? "text-indigo-600 dark:text-indigo-400" : "text-rose-600 dark:text-rose-400"}
-            subtext={financialMetrics.upiBankAmount?.subtext || "In Hand UPI & Bank Transfer"}
+            color={(financialMetrics.upiBankAmount?.amount ?? 0) >= 0 ? "text-indigo-600 dark:text-indigo-400" : "text-rose-600 dark:text-rose-400"}
+            subtext={financialMetrics.upiBankAmount?.subtext || "Cash in Bank / UPI"}
             onClick={() => navigate('/accounts/cash-book?mode=UPI_BANK')}
             actionIcon={Pencil}
             onAction={() => {
-              setEditingBankAmount(String(financialMetrics.upiBankAmount?.amount || 71447));
+              setEditingBankAmount(String(financialMetrics.upiBankAmount?.amount ?? 0));
               setIsBankModalOpen(true);
             }}
-            actionTitle="Edit UPI / Bank in Hand"
+            actionTitle="Edit Cash in Bank / UPI"
           />
 
           {/* 13. CAPITAL */}
@@ -2347,155 +2363,6 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
           </div>
         </div>
 
-        {/* CASH IN HAND UPDATE MODAL */}
-        {isCashModalOpen && (
-          <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-            <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-4">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-teal-50 dark:bg-teal-950/50 text-teal-600 border border-teal-100 dark:border-teal-900/50">
-                    <Coins size={18} />
-                  </div>
-                  <div>
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                      Set Current Cash in Hand
-                    </h3>
-                    <p className="text-xs text-slate-400">
-                      Update your physical cash in hand (Liquid Position)
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsCashModalOpen(false)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <X size={18} />
-                </button>
-              </div>
-
-              <form onSubmit={handleSaveCashInHand} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    Cash Amount (₹)
-                  </label>
-                  <div className="relative">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-sm">
-                      ₹
-                    </span>
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={editingCashAmount}
-                      onChange={(e) => setEditingCashAmount(e.target.value)}
-                      placeholder="Enter cash in hand e.g. 63100"
-                      className="w-full pl-8 pr-4 py-2.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-bold text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-teal-500 font-mono"
-                      autoFocus
-                      required
-                    />
-                  </div>
-                  <p className="text-[11px] text-slate-400 mt-1.5">
-                    Only bills totaling this amount will show as Cash. All other bills remain as Bank Transfer.
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setIsCashModalOpen(false)}
-                    className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={savingCash}
-                    className="flex items-center gap-1.5 px-5 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold shadow-md cursor-pointer disabled:opacity-50"
-                  >
-                    {savingCash ? <Loader2 size={13} className="animate-spin" /> : null}
-                    <span>Save Cash in Hand</span>
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
-
-        {/* Set Current UPI / Bank in Hand Modal */}
-        {isBankModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs">
-            <div className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-6 space-y-5 animate-in fade-in zoom-in duration-200">
-              <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
-                <div className="flex items-center gap-2.5">
-                  <div className="p-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 border border-indigo-100 dark:border-indigo-900/50">
-                    <Landmark size={18} />
-                  </div>
-                  <div>
-                    <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                      Set Current UPI / Bank in Hand
-                    </h3>
-                    <p className="text-xs text-slate-400">
-                      Update your current available balance across UPI & Bank accounts
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setIsBankModalOpen(false)}
-                  className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                >
-                  <X size={18} />
-                </button>
-              </div>
-
-              <form onSubmit={handleSaveBankInHand} className="space-y-4">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
-                    UPI / Bank Transfer Balance (₹)
-                  </label>
-                  <div className="relative">
-                    <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-sm">
-                      ₹
-                    </span>
-                    <input
-                      type="number"
-                      min="0"
-                      step="any"
-                      value={editingBankAmount}
-                      onChange={(e) => setEditingBankAmount(e.target.value)}
-                      placeholder="Enter UPI / Bank balance e.g. 71447"
-                      className="w-full pl-8 pr-4 py-2.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-bold text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500 font-mono"
-                      autoFocus
-                      required
-                    />
-                  </div>
-                  <p className="text-[11px] text-slate-400 mt-1.5">
-                    Your live in-hand funds held in bank accounts & UPI wallets.
-                  </p>
-                </div>
-
-                <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
-                  <button
-                    type="button"
-                    onClick={() => setIsBankModalOpen(false)}
-                    className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={savingBank}
-                    className="flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md cursor-pointer disabled:opacity-50"
-                  >
-                    {savingBank ? <Loader2 size={13} className="animate-spin" /> : null}
-                    <span>Save UPI / Bank in Hand</span>
-                  </button>
-                </div>
-              </form>
-            </div>
-          </div>
-        )}
       </motion.div>
     );
   };
@@ -2523,17 +2390,221 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
     </div>
   );
 
-  return renderAdminView();
+  return (
+    <>
+      {renderAdminView()}
+
+      {/* CASH IN HAND UPDATE MODAL */}
+      {isCashModalOpen && typeof document !== 'undefined' && createPortal(
+        <div
+          onClick={() => setIsCashModalOpen(false)}
+          style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 999999 }}
+          className="flex items-center justify-center p-4 bg-slate-900/60"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 rounded-2xl max-w-md w-full p-6 shadow-2xl border border-slate-200 dark:border-slate-800 space-y-4"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-teal-50 dark:bg-teal-950/50 text-teal-600 border border-teal-100 dark:border-teal-900/50">
+                  <Coins size={18} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Set Current Cash in Hand
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Update your physical cash in hand (Liquid Position)
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsCashModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveCashInHand} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Cash Amount (₹)
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-sm">
+                    ₹
+                  </span>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editingCashAmount}
+                    onChange={(e) => setEditingCashAmount(e.target.value)}
+                    placeholder="Enter current physical cash in hand"
+                    className="w-full pl-8 pr-4 py-2.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-bold text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-teal-500 font-mono"
+                    autoFocus
+                    required
+                  />
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Cash in Bank / UPI automatically balances to match your Retained Surplus. Future Cash transactions will add/deduct from Cash in Hand, and Bank/UPI transactions from Cash in Bank / UPI.
+                </p>
+                {(() => {
+                  const pool = (financialMetrics.liquidPosition?.amount ?? 0) + (financialMetrics.upiBankAmount?.amount ?? 0);
+                  const previewCash = editingCashAmount === '' || isNaN(Number(editingCashAmount))
+                    ? (financialMetrics.liquidPosition?.amount ?? 0)
+                    : Number(editingCashAmount);
+                  const previewBank = Math.round((pool - previewCash) * 100) / 100;
+                  const fmt = (n) => (n < 0 ? '-' : '') + formatINR(Math.abs(n));
+                  return (
+                    <div className="mt-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs flex items-center justify-between">
+                      <span className="text-slate-500 dark:text-slate-400 font-semibold">Auto-balanced Bank / UPI:</span>
+                      <span className={`font-mono font-bold ${previewBank >= 0 ? 'text-indigo-600 dark:text-indigo-400' : 'text-rose-600'}`}>
+                        {fmt(previewBank)}
+                      </span>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsCashModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingCash}
+                  className="flex items-center gap-1.5 px-5 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-bold shadow-md cursor-pointer disabled:opacity-50"
+                >
+                  {savingCash ? <Loader2 size={13} className="animate-spin" /> : null}
+                  <span>Save Cash in Hand</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+
+      {/* CASH IN BANK / UPI UPDATE MODAL */}
+      {isBankModalOpen && typeof document !== 'undefined' && createPortal(
+        <div
+          onClick={() => setIsBankModalOpen(false)}
+          style={{ position: 'fixed', top: 0, left: 0, right: 0, bottom: 0, zIndex: 999999 }}
+          className="flex items-center justify-center p-4 bg-slate-900/60"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-6 space-y-5"
+          >
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <div className="flex items-center gap-2.5">
+                <div className="p-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 border border-indigo-100 dark:border-indigo-900/50">
+                  <Landmark size={18} />
+                </div>
+                <div>
+                  <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                    Set Cash in Bank / UPI
+                  </h3>
+                  <p className="text-xs text-slate-400">
+                    Update your available balance across UPI & Bank accounts
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setIsBankModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X size={18} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSaveBankInHand} className="space-y-4">
+              <div>
+                <label className="block text-xs font-bold text-slate-700 dark:text-slate-300 mb-1">
+                  Cash in Bank / UPI Balance (₹)
+                </label>
+                <div className="relative">
+                  <span className="absolute left-3.5 top-1/2 -translate-y-1/2 font-bold text-slate-400 text-sm">
+                    ₹
+                  </span>
+                  <input
+                    type="number"
+                    step="any"
+                    value={editingBankAmount}
+                    onChange={(e) => setEditingBankAmount(e.target.value)}
+                    placeholder="Enter current Bank / UPI balance"
+                    className="w-full pl-8 pr-4 py-2.5 bg-slate-50 dark:bg-slate-800/80 border border-slate-200 dark:border-slate-700 rounded-xl text-sm font-bold text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-indigo-500 font-mono"
+                    autoFocus
+                    required
+                  />
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  Cash in Hand automatically balances to match your Retained Surplus. Future Bank/UPI transactions will add/deduct from Cash in Bank / UPI, and Cash transactions from Cash in Hand.
+                </p>
+                {(() => {
+                  const pool = (financialMetrics.liquidPosition?.amount ?? 0) + (financialMetrics.upiBankAmount?.amount ?? 0);
+                  const previewBank = editingBankAmount === '' || isNaN(Number(editingBankAmount))
+                    ? (financialMetrics.upiBankAmount?.amount ?? 0)
+                    : Number(editingBankAmount);
+                  const previewCash = Math.round((pool - previewBank) * 100) / 100;
+                  const fmt = (n) => (n < 0 ? '-' : '') + formatINR(Math.abs(n));
+                  return (
+                    <div className="mt-2.5 p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 text-xs flex items-center justify-between">
+                      <span className="text-slate-500 dark:text-slate-400 font-semibold">Auto-balanced Cash in Hand:</span>
+                      <span className={`font-mono font-bold ${previewCash >= 0 ? 'text-teal-600 dark:text-teal-400' : 'text-rose-600'}`}>
+                        {fmt(previewCash)}
+                      </span>
+                    </div>
+                  );
+                })()}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsBankModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingBank}
+                  className="flex items-center gap-1.5 px-5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-bold shadow-md cursor-pointer disabled:opacity-50"
+                >
+                  {savingBank ? <Loader2 size={13} className="animate-spin" /> : null}
+                  <span>Save Cash in Bank / UPI</span>
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>,
+        document.body
+      )}
+    </>
+  );
 };
 
 const StatCard = ({ label, value, badge, icon: Icon, color, subtext, onClick, onAction, actionIcon: ActionIcon, actionTitle }) => (
-  <div 
-    onClick={onClick}
-    className={`bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-4 rounded-2xl relative overflow-hidden group shadow-2xs hover:shadow-xs transition-all hover:border-slate-350 dark:hover:border-slate-700 flex flex-col justify-between ${
-      onClick ? 'cursor-pointer hover:translate-y-[-2px] active:translate-y-0' : ''
-    }`}
-  >
-    <div className="flex justify-between items-start mb-2">
+  <div className={`bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 p-4 rounded-2xl relative overflow-hidden group shadow-2xs hover:shadow-xs transition-all hover:border-slate-350 dark:hover:border-slate-700 flex flex-col justify-between ${
+    onClick ? 'hover:translate-y-[-2px] active:translate-y-0' : ''
+  }`}>
+    {onClick && (
+      <div
+        onClick={onClick}
+        className="absolute inset-0 z-0 cursor-pointer"
+        aria-label={label}
+      />
+    )}
+    <div className="flex justify-between items-start mb-2 pointer-events-none relative z-10">
       <div className="flex items-center gap-1.5 flex-wrap">
         <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider">
           {label}
@@ -2544,29 +2615,31 @@ const StatCard = ({ label, value, badge, icon: Icon, color, subtext, onClick, on
           </span>
         )}
       </div>
-      <div className="flex items-center gap-1.5">
+      <div className="flex items-center gap-1.5 pointer-events-auto relative z-20">
         {onAction && ActionIcon && (
           <button
             type="button"
             title={actionTitle || "Edit"}
             onClick={(e) => {
+              e.preventDefault();
               e.stopPropagation();
               onAction();
             }}
-            className="p-1 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+            className="flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold text-slate-600 hover:text-slate-900 dark:text-slate-300 dark:hover:text-white bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 border border-slate-200 dark:border-slate-700 transition-colors cursor-pointer"
           >
-            <ActionIcon size={12} />
+            <ActionIcon size={11} />
+            <span>Edit</span>
           </button>
         )}
         {Icon && (
-          <div className={`p-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 ${color || 'text-slate-600 dark:text-slate-400'} shrink-0`}>
+          <div className={`p-1.5 rounded-lg bg-slate-50 dark:bg-slate-800/80 ${color || 'text-slate-600 dark:text-slate-400'} shrink-0 pointer-events-none`}>
             <Icon size={14} />
           </div>
         )}
       </div>
     </div>
 
-    <div>
+    <div className="pointer-events-none relative z-10">
       <h3 className={`text-xl sm:text-2xl font-black font-mono tracking-tight ${color || 'text-slate-900 dark:text-white'}`}>
         {value}
       </h3>
