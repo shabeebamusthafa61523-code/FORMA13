@@ -363,6 +363,22 @@ export const syncEntireJob = async (job) => {
       }
     }
 
+    // 4. Prune orphaned synced Expense & SalaryPayment records no longer on this job
+    const validPurchaseItemIds = (job.purchasesAndExpenses || []).map(i => i._id).filter(Boolean);
+    const validWageIds = (job.dailyWages || []).map(w => w._id).filter(Boolean);
+    const allValidItemIds = [...validPurchaseItemIds, ...validWageIds];
+
+    await Expense.deleteMany({
+      'syncSource.module': 'Fabrication',
+      'syncSource.fabricationJobId': job.jobId,
+      'syncSource.fabricationItemId': { $nin: allValidItemIds, $ne: null }
+    });
+    await SalaryPayment.deleteMany({
+      'syncSource.module': 'Fabrication',
+      'syncSource.fabricationJobId': job.jobId,
+      'syncSource.fabricationItemId': { $nin: validWageIds, $ne: null }
+    });
+
     return true;
   } catch (error) {
     console.error(`[FabricationAccountsSync] Error syncing entire job ${job?.jobId}:`, error);
