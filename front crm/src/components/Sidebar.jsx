@@ -3,6 +3,7 @@ import { Link, useLocation } from 'react-router-dom';
 import { 
   LayoutDashboard,
   Coins,
+  HandCoins,
   Users, 
   UserCheck,
   Building2,
@@ -118,6 +119,7 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
 
   const showDashboard = hasPerm('Dashboard', '/dashboard') || hasPerm('Admin Dashboard', '/dashboard');
   const showEmployees = hasPerm('Employees', '/users') || hasPerm('Users', '/users');
+  const showEmployeeAdvances = isSuper || hasPerm('Employee Advances', '/employee-advances') || hasPerm('Advances', '/employee-advances') || showEmployees || hasPerm('Accounts', '/accounts') || !userPermissions || userPermissions.length === 0;
   const showClients = hasPerm('Clients', '/clients');
   const showSuppliers = isSuper || hasPerm('Suppliers', '/suppliers') || hasPerm('Vendors', '/suppliers') || hasPerm('Clients', '/clients') || hasPerm('Accounts', '/accounts') || !userPermissions || userPermissions.length === 0;
   const showClientLeads = isSuper || hasPerm('Client Leads', '/client-leads') || hasPerm('Leads', '/client-leads') || hasPerm('Clients', '/clients');
@@ -231,6 +233,22 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
             >
               <Users size={20} className="shrink-0" />
               {!isCollapsed && <span className="truncate">Employees</span>}
+            </Link>
+          )}
+
+          {/* Employee Advances */}
+          {showEmployeeAdvances && (
+            <Link
+              to="/employee-advances"
+              className={`flex items-center gap-3.5 px-4 py-3.5 rounded-xl text-base font-semibold transition-all ${
+                activePath === '/employee-advances'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+              title={isCollapsed ? 'Employee Advances' : undefined}
+            >
+              <HandCoins size={20} className="shrink-0" />
+              {!isCollapsed && <span className="truncate">Employee Advances</span>}
             </Link>
           )}
 
@@ -513,6 +531,22 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
             >
               <Users size={20} className="shrink-0" />
               <span>Employees</span>
+            </Link>
+          )}
+
+          {/* Employee Advances */}
+          {showEmployeeAdvances && (
+            <Link
+              to="/employee-advances"
+              onClick={() => setIsMobileOpen(false)}
+              className={`flex items-center gap-3.5 px-4 py-3.5 rounded-xl text-base font-semibold transition-all ${
+                activePath === '/employee-advances'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <HandCoins size={20} className="shrink-0" />
+              <span>Employee Advances</span>
             </Link>
           )}
 

@@ -7,6 +7,7 @@ import {
   BookOpen, FileText, CheckCircle, XCircle, RefreshCw
 } from 'lucide-react';
 import { createSalaryPayment, getSalaryPayments } from '../../services/accountsService';
+import { getPendingEmployeeAdvance } from '../../services/fabricationService';
 import { useToast } from '../ToastProvider';
 
 const CreatePayslipModal = ({ isOpen, onClose, onSuccess }) => {
@@ -26,6 +27,8 @@ const CreatePayslipModal = ({ isOpen, onClose, onSuccess }) => {
   const [partialPaidAmount, setPartialPaidAmount] = useState('');
   const [paymentMode, setPaymentMode] = useState('Cash');
   const [remarks, setRemarks] = useState('');
+  const [pendingAdvanceBalance, setPendingAdvanceBalance] = useState(0);
+  const [advanceDeducted, setAdvanceDeducted] = useState('0');
 
   // Employee Ledger State
   const [ledgerLogs, setLedgerLogs] = useState([]);
@@ -95,6 +98,20 @@ const CreatePayslipModal = ({ isOpen, onClose, onSuccess }) => {
   useEffect(() => {
     if (isOpen && selectedEmployeeId) {
       fetchEmployeeLedger(selectedEmployeeId);
+      getPendingEmployeeAdvance({ employeeId: selectedEmployeeId })
+        .then(res => {
+          const bal = Number(res?.data?.pendingBalance || 0);
+          setPendingAdvanceBalance(bal);
+          const gross = Number(amount || 0);
+          setAdvanceDeducted(String(Math.min(bal, gross)));
+        })
+        .catch(() => {
+          setPendingAdvanceBalance(0);
+          setAdvanceDeducted('0');
+        });
+    } else {
+      setPendingAdvanceBalance(0);
+      setAdvanceDeducted('0');
     }
   }, [isOpen, selectedEmployeeId]);
 
@@ -141,14 +158,20 @@ const CreatePayslipModal = ({ isOpen, onClose, onSuccess }) => {
 
     setSubmitting(true);
     try {
+      const grossAmt = Number(amount || 0);
+      const advDedAmt = Math.min(grossAmt, pendingAdvanceBalance, Math.max(0, Number(advanceDeducted || 0)));
+      const netAfterAdv = Math.max(0, Math.round((grossAmt - advDedAmt) * 100) / 100);
       const finalPaidVal = status === 'PARTIALLY_PAID'
-        ? Number(partialPaidAmount || 0)
-        : Number(amount);
+        ? Math.min(netAfterAdv, Number(partialPaidAmount || 0))
+        : netAfterAdv;
 
       const payload = {
         employeeId: selectedEmployeeId,
         paidAmount: finalPaidVal,
-        basicSalary: Number(amount),
+        basicSalary: grossAmt,
+        totalEarnings: grossAmt,
+        advanceSalary: advDedAmt,
+        totalDeductions: advDedAmt,
         paymentDate,
         month: paymentDate ? new Date(paymentDate).toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }) : new Date().toLocaleDateString('en-IN', { month: 'long', year: 'numeric' }),
         status,
@@ -383,6 +406,33 @@ const CreatePayslipModal = ({ isOpen, onClose, onSuccess }) => {
                     </select>
                   </div>
                 </div>
+
+                {pendingAdvanceBalance > 0 && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 space-y-2">
+                    <div className="flex items-center justify-between text-xs font-bold text-amber-800 dark:text-amber-300">
+                      <span>Pending Employee Advance: ₹{pendingAdvanceBalance.toLocaleString('en-IN')}</span>
+                      <span>Net Cash Paid: ₹{Math.max(0, Number(amount || 0) - Math.min(Number(amount || 0), pendingAdvanceBalance, Number(advanceDeducted || 0))).toLocaleString('en-IN')}</span>
+                    </div>
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="text-[11px] font-semibold text-amber-900 dark:text-amber-200">
+                        Deduct from Advance (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        max={Math.min(Number(amount || 0), pendingAdvanceBalance)}
+                        step="any"
+                        value={advanceDeducted}
+                        onChange={e => {
+                          const raw = Math.max(0, Number(e.target.value) || 0);
+                          const capped = Math.min(Number(amount || 0), pendingAdvanceBalance, raw);
+                          setAdvanceDeducted(String(capped));
+                        }}
+                        className="w-32 px-2.5 py-1 bg-white dark:bg-slate-900 border border-amber-300 rounded-lg text-xs font-bold text-right"
+                      />
+                    </div>
+                  </div>
+                )}
 
                 {/* 4TH ROW: Status */}
                 <div>

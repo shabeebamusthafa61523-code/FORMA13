@@ -31,7 +31,7 @@ const expenseSchema = new mongoose.Schema({
     required: true
   },
   syncSource: {
-    module: { type: String, enum: ['Manual', 'Fabrication', 'Academy', 'General'], default: 'Manual' },
+    module: { type: String, enum: ['Manual', 'Fabrication', 'Academy', 'General', 'EmployeeAdvance'], default: 'Manual' },
     fabricationJobId: { type: String, default: null, index: true },
     fabricationItemId: { type: mongoose.Schema.Types.ObjectId, default: null, index: true },
     isAutoSynced: { type: Boolean, default: false }

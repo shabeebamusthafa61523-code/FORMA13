@@ -1,7 +1,12 @@
 import ClientLead from '../models/clientLead.model.js';
 import User from '../models/user.model.js';
 import Client from '../models/client.model.js';
-import { generateClientId, syncLeadToClient, syncLeadChangesToClientsAndWorkspace } from '../services/client.service.js';
+import {
+  generateClientId,
+  isConfirmedLeadStatus,
+  syncLeadToClient,
+  syncLeadChangesToClientsAndWorkspace
+} from '../services/client.service.js';
 
 /**
  * GET /api/v1/client-leads
@@ -169,13 +174,14 @@ export const createClientLead = async (req, res, next) => {
     });
 
     // Check if status is Confirm/Confirmed/Converted on creation
-    const newStatus = String(newLead.status || '').trim().toLowerCase();
-    if (['confirm', 'confirmed', 'converted'].includes(newStatus)) {
+    let isCreatedConfirmed = false;
+    if (isConfirmedLeadStatus(newLead.status)) {
+      isCreatedConfirmed = true;
       newLead.status = 'Confirmed';
-      const client = await syncLeadToClient(newLead, currentUserId);
+      newLead.convertedAt = newLead.convertedAt ? new Date(newLead.convertedAt) : new Date();
+      const client = await syncLeadToClient(newLead, currentUserId, { isNewConfirmation: true });
       if (client) {
         newLead.convertedToClient = client._id;
-        newLead.convertedAt = new Date();
       }
     }
 
@@ -186,11 +192,8 @@ export const createClientLead = async (req, res, next) => {
       .populate('createdBy', 'name email')
       .populate('convertedToClient');
 
-    if (populated) {
-      const isConfirmed = ['confirm', 'confirmed', 'converted'].includes(String(populated.status || '').toLowerCase());
-      if (isConfirmed) {
-        await syncLeadChangesToClientsAndWorkspace(populated, currentUserId);
-      }
+    if (populated && isCreatedConfirmed) {
+      await syncLeadChangesToClientsAndWorkspace(populated, currentUserId, { isNewConfirmation: true });
     }
 
     return res.status(201).json({
@@ -219,15 +222,19 @@ export const updateClientLead = async (req, res, next) => {
       req.body.leadsReceivedDate = new Date(req.body.leadsReceivedDate);
     }
     const newStatus = req.body.status;
-    const isConfirming = newStatus && ['confirm', 'confirmed', 'converted'].includes(String(newStatus).toLowerCase());
+    const wasAlreadyConfirmed = isConfirmedLeadStatus(existingLead.status);
+    const isConfirming = newStatus !== undefined && isConfirmedLeadStatus(newStatus);
+    const isNewConfirmation = isConfirming && (!wasAlreadyConfirmed || !existingLead.convertedAt);
 
     if (isConfirming) {
       req.body.status = 'Confirmed';
+      if (isNewConfirmation) {
+        req.body.convertedAt = req.body.convertedAt ? new Date(req.body.convertedAt) : new Date();
+      }
       const mergedLeadData = { ...existingLead.toObject(), ...req.body };
-      const client = await syncLeadToClient(mergedLeadData, currentUserId);
+      const client = await syncLeadToClient(mergedLeadData, currentUserId, { isNewConfirmation });
       if (client) {
         req.body.convertedToClient = client._id;
-        req.body.convertedAt = new Date();
       }
     }
 
@@ -241,7 +248,7 @@ export const updateClientLead = async (req, res, next) => {
       .populate('convertedToClient');
 
     if (updatedLead) {
-      await syncLeadChangesToClientsAndWorkspace(updatedLead, currentUserId);
+      await syncLeadChangesToClientsAndWorkspace(updatedLead, currentUserId, { isNewConfirmation });
     }
 
     return res.status(200).json({
@@ -315,12 +322,12 @@ export const importClientLeads = async (req, res, next) => {
 
     // Auto-sync any imported confirmed leads to Client collection
     for (const lead of inserted) {
-      if (['confirm', 'confirmed', 'converted'].includes(String(lead.status || '').toLowerCase())) {
-        const client = await syncLeadToClient(lead, currentUserId);
+      if (isConfirmedLeadStatus(lead.status)) {
+        lead.status = 'Confirmed';
+        lead.convertedAt = lead.convertedAt || new Date();
+        const client = await syncLeadToClient(lead, currentUserId, { isNewConfirmation: true });
         if (client) {
           lead.convertedToClient = client._id;
-          lead.convertedAt = new Date();
-          lead.status = 'Confirmed';
           await lead.save();
         }
       }

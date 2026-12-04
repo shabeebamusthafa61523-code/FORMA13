@@ -59,6 +59,7 @@ import MdDashboard from './pages/MdDashboard';
 import AccountsPage from './pages/AccountsPage';
 import AdditionalIncomePage from './pages/AdditionalIncomePage';
 import GeneralExpensePage from './pages/GeneralExpensePage';
+import EmployeeAdvancesPage from './pages/EmployeeAdvancesPage';
 import LeavesPage from './pages/LeavesPage';
 import ApprovalsPage from './pages/ApprovalsPage';
 import PayslipsPage from './pages/PayslipsPage';
@@ -248,6 +249,9 @@ function App() {
         {/* General Expense Module */}
         <Route path="/general-expenses" element={<ProtectedRoute><MainLayout><GeneralExpensePage /></MainLayout></ProtectedRoute>} />
         <Route path="/general-expense" element={<ProtectedRoute><MainLayout><GeneralExpensePage /></MainLayout></ProtectedRoute>} />
+
+        {/* Employee Advances Standalone Module */}
+        <Route path="/employee-advances" element={<ProtectedRoute><MainLayout><EmployeeAdvancesPage /></MainLayout></ProtectedRoute>} />
 
         {/* Accounts Department Module Routes */}
         <Route path="/accounts" element={<ProtectedRoute><MainLayout><AccountsPage /></MainLayout></ProtectedRoute>} />

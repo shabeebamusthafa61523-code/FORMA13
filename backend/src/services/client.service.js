@@ -3,6 +3,18 @@ import ClientLead from '../models/clientLead.model.js';
 import FabricationJob from '../models/fabricationJob.model.js';
 import { syncQuotationToSales, deleteEntireJobFinancials } from './fabricationAccountsSync.service.js';
 
+export const isConfirmedLeadStatus = (status) => {
+  return ['confirm', 'confirmed', 'converted'].includes(String(status || '').trim().toLowerCase());
+};
+
+const resolveLeadConfirmationDate = (lead, fallback = new Date()) => {
+  if (lead?.convertedAt) {
+    const parsed = new Date(lead.convertedAt);
+    if (!isNaN(parsed.getTime())) return parsed;
+  }
+  return new Date(fallback);
+};
+
 export const generateClientId = async () => {
   const currentYear = new Date().getFullYear();
   const prefix = `CLI-${currentYear}-`;
@@ -23,16 +35,19 @@ export const generateClientId = async () => {
 };
 
 /**
- * Creates or synchronizes a Client record from a confirmed ClientLead
+ * Creates or synchronizes a Client record from a confirmed ClientLead.
+ * Uses the status-confirmation timestamp (`convertedAt`) as `clientDate`.
  */
-export const syncLeadToClient = async (lead, currentUserId) => {
+export const syncLeadToClient = async (lead, currentUserId, options = {}) => {
   try {
     if (!lead) return null;
 
-    const isConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+    const isConfirmed = isConfirmedLeadStatus(lead.status);
     if (!isConfirmed && !lead.convertedToClient) {
       return null;
     }
+
+    const confirmedDate = resolveLeadConfirmationDate(lead);
 
     let client = null;
     if (lead.convertedToClient) {
@@ -68,7 +83,7 @@ export const syncLeadToClient = async (lead, currentUserId) => {
         status: 'Active',
         notes: lead.remarks || (lead.interestedService ? `Interested in: ${lead.interestedService}` : ''),
         leadSource: lead.source || 'Client Leads',
-        clientDate: lead.leadsReceivedDate || lead.createdAt || new Date(),
+        clientDate: confirmedDate,
         createdBy: currentUserId || lead.createdBy
       });
       await client.save();
@@ -97,6 +112,10 @@ export const syncLeadToClient = async (lead, currentUserId) => {
         client.status = 'Active';
         updated = true;
       }
+      if (options.isNewConfirmation) {
+        client.clientDate = confirmedDate;
+        updated = true;
+      }
       if (updated) {
         await client.save();
       }
@@ -116,7 +135,7 @@ export const syncLeadToClient = async (lead, currentUserId) => {
       );
 
       // Auto-transfer quotation from Lead to FabricationJob so it's immediately present under Client & Workspace
-      await syncLeadQuotationToJob(lead, client, currentUserId);
+      await syncLeadQuotationToJob(lead, client, currentUserId, options);
     }
 
     return client;
@@ -130,11 +149,11 @@ export const syncLeadToClient = async (lead, currentUserId) => {
  * Propagates updates from a ClientLead (e.g., name, company, phone, email)
  * to the corresponding Client in the Clients Directory and to all Workspace FabricationJobs.
  */
-export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) => {
+export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId, options = {}) => {
   try {
     if (!lead) return null;
 
-    const isConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+    const isConfirmed = isConfirmedLeadStatus(lead.status);
 
     // If the lead is not confirmed, it MUST NOT create or show a job in Workspace!
     if (!isConfirmed) {
@@ -182,9 +201,11 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
     }
 
     if (!client) {
-      client = await syncLeadToClient(lead, currentUserId);
+      client = await syncLeadToClient(lead, currentUserId, options);
     }
     if (!client) return null;
+
+    const confirmedDate = resolveLeadConfirmationDate(lead);
 
     // Client exists - propagate updated fields
     const targetClientName = (lead.leadName || lead.companyName || '').trim();
@@ -211,6 +232,10 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
       client.status = 'Active';
       clientUpdated = true;
     }
+    if (options.isNewConfirmation) {
+      client.clientDate = confirmedDate;
+      clientUpdated = true;
+    }
 
     if (clientUpdated) {
       await client.save();
@@ -219,7 +244,7 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
     // Ensure lead points to this client
     if (!lead.convertedToClient && client._id) {
       lead.convertedToClient = client._id;
-      lead.convertedAt = lead.convertedAt || new Date();
+      lead.convertedAt = lead.convertedAt || confirmedDate;
       await ClientLead.findByIdAndUpdate(lead._id, {
         convertedToClient: client._id,
         convertedAt: lead.convertedAt
@@ -239,7 +264,7 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
     );
 
     // Auto-transfer quotation from Lead to FabricationJob so it's immediately present under Workspace in MongoDB
-    await syncLeadQuotationToJob(lead, client, currentUserId);
+    await syncLeadQuotationToJob(lead, client, currentUserId, options);
 
     return client;
   } catch (err) {
@@ -253,15 +278,17 @@ export const syncLeadChangesToClientsAndWorkspace = async (lead, currentUserId) 
  * client's Workspace FabricationJob upon confirmation/conversion, and ensures
  * a Workspace FabricationJob exists even if quotation items are not yet populated.
  */
-export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
+export const syncLeadQuotationToJob = async (lead, client, currentUserId, options = {}) => {
   try {
     if (!lead || !client) return null;
 
-    const isLeadConfirmed = lead.status && ['confirm', 'confirmed', 'converted'].includes(String(lead.status).toLowerCase());
+    const isLeadConfirmed = isConfirmedLeadStatus(lead.status);
     if (!isLeadConfirmed) {
       // ONLY confirmed leads can create or sync to a FabricationJob in Workspace!
       return null;
     }
+
+    const confirmedDate = resolveLeadConfirmationDate(lead, client.clientDate || new Date());
 
     let job = await FabricationJob.findOne({ client: client._id });
     if (!job && client.phone) {
@@ -316,7 +343,7 @@ export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
         clientEmail: client.email || '',
         siteAddress: client.address || lead.city || '',
         status: 'Confirmed / In Progress',
-        startDate: lead.quotation?.date || lead.leadsReceivedDate || new Date(),
+        startDate: confirmedDate,
         quotationItems: mappedQuotationItems,
         quotationDiscount: lead.quotation?.discount || { type: 'fixed', value: 0, amount: 0 },
         terms: lead.quotation?.terms || [],
@@ -352,6 +379,10 @@ export const syncLeadQuotationToJob = async (lead, client, currentUserId) => {
       }
       if (job.status === 'Quotation Stage') {
         job.status = 'Confirmed / In Progress';
+        job.startDate = confirmedDate;
+        needsSave = true;
+      } else if (options.isNewConfirmation) {
+        job.startDate = confirmedDate;
         needsSave = true;
       }
 
@@ -438,7 +469,7 @@ export const syncClientChangesToLeadsAndWorkspace = async (client) => {
     if (client.phone) leadUpdateFields.phone = client.phone;
     if (client.email) leadUpdateFields.email = client.email;
     if (client.clientDate) {
-      leadUpdateFields.leadsReceivedDate = new Date(client.clientDate);
+      leadUpdateFields.convertedAt = new Date(client.clientDate);
     }
 
     if (Object.keys(leadUpdateFields).length > 0) {

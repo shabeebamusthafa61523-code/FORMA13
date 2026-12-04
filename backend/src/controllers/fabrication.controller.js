@@ -21,6 +21,10 @@ import FabricationItemPreset from '../models/fabricationItemPreset.model.js';
 import Vendor from '../models/vendor.model.js';
 import SupplierPayment from '../models/supplierPayment.model.js';
 import ExpenseCategory from '../models/expenseCategory.model.js';
+import {
+  getEmployeePendingAdvanceSummary,
+  syncWageAdvanceRecovery
+} from '../services/employeeAdvance.service.js';
 
 export const DEFAULT_INVOICE_TERMS = [
   { text: '50% advance payment required with confirmed work order to procure raw materials.', enabled: true, order: 1, isDefault: true },
@@ -795,6 +799,39 @@ export const deleteQuotationSubItem = async (req, res) => {
 // ==========================================
 // 7. DAILY WAGES CRUD (Employee Selection & Date Picker)
 // ==========================================
+const resolveWageAdvanceDeduction = async ({
+  employee,
+  employeeName,
+  calcWage,
+  requestedAdvanceDeducted,
+  excludeDailyWageId = null
+}) => {
+  const summary = await getEmployeePendingAdvanceSummary({
+    employeeId: employee,
+    employeeName,
+    excludeDailyWageId
+  });
+  const pendingBalance = summary.pendingBalance || 0;
+  let advanceDeducted = 0;
+
+  if (requestedAdvanceDeducted !== undefined && requestedAdvanceDeducted !== null && requestedAdvanceDeducted !== '') {
+    const reqNum = Math.max(0, Number(requestedAdvanceDeducted) || 0);
+    if (reqNum > pendingBalance + 0.01) {
+      return {
+        error: `Advance deduction (₹${reqNum.toLocaleString('en-IN')}) exceeds pending advance balance (₹${pendingBalance.toLocaleString('en-IN')}).`
+      };
+    }
+    advanceDeducted = Math.min(calcWage, pendingBalance, reqNum);
+  } else if (pendingBalance > 0 && calcWage > 0) {
+    // Auto-deduct from pending advance when no explicit deduction override is provided
+    advanceDeducted = Math.min(calcWage, pendingBalance);
+  }
+
+  advanceDeducted = Math.round(advanceDeducted * 100) / 100;
+  const netPayable = Math.max(0, Math.round((calcWage - advanceDeducted) * 100) / 100);
+  return { advanceDeducted, netPayable, resolvedEmployee: summary.employee || employee || undefined, resolvedEmployeeName: summary.employeeName || employeeName };
+};
+
 export const addDailyWage = async (req, res) => {
   try {
     const { id } = req.params;
@@ -808,6 +845,7 @@ export const addDailyWage = async (req, res) => {
       overtimeHours = 0,
       overtimeRate = 0,
       totalWage,
+      advanceDeducted: requestedAdvanceDeducted,
       notes = ''
     } = req.body;
 
@@ -822,22 +860,41 @@ export const addDailyWage = async (req, res) => {
       ? Number(totalWage)
       : (Number(dailyRate) + (Number(overtimeHours) * Number(overtimeRate)));
 
+    const advResult = await resolveWageAdvanceDeduction({
+      employee,
+      employeeName,
+      calcWage,
+      requestedAdvanceDeducted
+    });
+    if (advResult.error) {
+      return res.status(400).json({ success: false, message: advResult.error });
+    }
+
     job.dailyWages.push({
       date: date ? new Date(date) : new Date(),
-      employee: employee || undefined,
-      employeeName,
+      employee: advResult.resolvedEmployee,
+      employeeName: advResult.resolvedEmployeeName,
       workDescription: workDescription || '',
       shiftType,
       dailyRate: Number(dailyRate) || 0,
       overtimeHours: Number(overtimeHours) || 0,
       overtimeRate: Number(overtimeRate) || 0,
       totalWage: calcWage,
+      advanceDeducted: advResult.advanceDeducted,
+      netPayable: advResult.netPayable,
       notes
     });
 
     await job.save();
     try {
       const addedWage = job.dailyWages[job.dailyWages.length - 1];
+      await syncWageAdvanceRecovery({
+        job,
+        wage: addedWage,
+        advanceDeducted: addedWage.advanceDeducted,
+        recordedBy: req.user?.id || null,
+        recordedByName: req.user?.name || req.user?.email || ''
+      });
       await syncWageToSalaryAndExpense(job, addedWage);
     } catch (e) { console.error("Sync error:", e); }
 
@@ -865,6 +922,7 @@ export const updateDailyWage = async (req, res) => {
       overtimeHours,
       overtimeRate,
       totalWage,
+      advanceDeducted: requestedAdvanceDeducted,
       notes
     } = req.body;
 
@@ -890,9 +948,34 @@ export const updateDailyWage = async (req, res) => {
       wage.totalWage = wage.dailyRate + (wage.overtimeHours * wage.overtimeRate);
     }
 
+    const effectiveAdvInput = requestedAdvanceDeducted !== undefined
+      ? requestedAdvanceDeducted
+      : wage.advanceDeducted;
+
+    const advResult = await resolveWageAdvanceDeduction({
+      employee: wage.employee,
+      employeeName: wage.employeeName,
+      calcWage: wage.totalWage,
+      requestedAdvanceDeducted: effectiveAdvInput,
+      excludeDailyWageId: wage._id
+    });
+    if (advResult.error) {
+      return res.status(400).json({ success: false, message: advResult.error });
+    }
+
+    wage.advanceDeducted = advResult.advanceDeducted;
+    wage.netPayable = advResult.netPayable;
+
     await job.save();
     try {
       const updatedWage = job.dailyWages.id(wageId);
+      await syncWageAdvanceRecovery({
+        job,
+        wage: updatedWage,
+        advanceDeducted: updatedWage.advanceDeducted,
+        recordedBy: req.user?.id || null,
+        recordedByName: req.user?.name || req.user?.email || ''
+      });
       await syncWageToSalaryAndExpense(job, updatedWage);
     } catch (e) { console.error("Sync error:", e); }
 

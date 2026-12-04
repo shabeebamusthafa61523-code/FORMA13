@@ -30,10 +30,12 @@ import {
 } from 'lucide-react';
 import { getOpeningBalance, setOpeningBalance as saveOpeningBalanceApi } from '../../services/accountsService';
 import { useToast } from '../ToastProvider';
+import { useUser } from '../../contexts/UserContext';
 import ConfirmModal from '../ConfirmModal';
 
 const AddExpenseTab = () => {
   const { showToast } = useToast();
+  const { user: authUser } = useUser() || {};
   const [expenseSubTab, setExpenseSubTab] = useState(() => {
     // if (typeof window !== 'undefined' && window.location.pathname.includes('/accounts/categories')) {
     //   return 'categories';
@@ -403,6 +405,27 @@ const AddExpenseTab = () => {
 
   // View Attachment Modal
   const [previewFile, setPreviewFile] = useState(null);
+
+  const isSuperAdmin = useMemo(() => {
+    const checkUser = (u) => {
+      if (!u) return false;
+      const roleStr = String(u.role || u.roleName || '').toLowerCase().trim();
+      const roleIdStr = String(u.role_id ?? u.roleId ?? '').trim();
+      return Boolean(
+        u.isSuperAdmin === true ||
+        u.is_super_admin === true ||
+        u.isSuper === true ||
+        roleStr.includes('super') ||
+        roleIdStr === '0'
+      );
+    };
+    if (checkUser(authUser)) return true;
+    try {
+      return checkUser(JSON.parse(localStorage.getItem('user') || '{}'));
+    } catch {
+      return false;
+    }
+  }, [authUser]);
 
   const currentUserStr = localStorage.getItem('user');
   let currentUserName = 'Current User';
@@ -1135,7 +1158,16 @@ const AddExpenseTab = () => {
                           >
                             <Edit3 size={14} />
                           </button>
-                          
+                          {isSuperAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => triggerDeleteExpense(exp._id || exp.id)}
+                              className="p-1 rounded-lg text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition cursor-pointer"
+                              title="Superadmin Delete Expense"
+                            >
+                              <Trash2 size={14} />
+                            </button>
+                          )}
                         </div>
                       </td>
                     </tr>

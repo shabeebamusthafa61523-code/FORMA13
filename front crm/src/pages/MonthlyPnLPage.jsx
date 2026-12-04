@@ -24,6 +24,11 @@ const formatINR = (val) => {
   return isNeg ? `-₹${absFormatted}` : `+₹${absFormatted}`;
 };
 
+const formatCurrency = (val) => {
+  const num = Number(val) || 0;
+  return `₹${Math.abs(num).toLocaleString('en-IN', { maximumFractionDigits: 0 })}`;
+};
+
 const MonthlyPnLPage = () => {
   const { showToast } = useToast();
 
@@ -70,10 +75,12 @@ const MonthlyPnLPage = () => {
     return monthlyData.map((m, idx) => ({
       index: idx + 1,
       month: m.monthName,
-      incomeTotal: m.incomeTotal || 0,
+      salesTotal: m.salesTotal !== undefined ? m.salesTotal : (m.incomeTotal || 0),
+      cashCollectedTotal: m.cashCollectedTotal || 0,
       netPurchases: m.netPurchases || 0,
       grossSalaries: m.salaries || 0,
       wageCredits: m.wageCredits || 0,
+      advanceRepayments: m.advanceRepayments || 0,
       netSalaries: m.netSalaries !== undefined ? m.netSalaries : m.salaries,
       siteExpenses: m.siteExpenses || 0,
       pnlWithoutGenExp: m.pnlWithoutGeneralExpense !== undefined ? m.pnlWithoutGeneralExpense : m.netProfit,
@@ -87,15 +94,17 @@ const MonthlyPnLPage = () => {
   const excelColumns = useMemo(() => [
     { header: '#', key: 'index', width: 8 },
     { header: 'Month', key: 'month', width: 22 },
-    { header: 'Total Income (₹)', key: 'incomeTotal', width: 18 },
+    { header: 'Total Sales (₹)', key: 'salesTotal', width: 18 },
+    { header: 'Cash Collected (₹)', key: 'cashCollectedTotal', width: 18 },
     { header: 'Net Purchases (₹)', key: 'netPurchases', width: 18 },
     { header: 'Gross Salaries (₹)', key: 'grossSalaries', width: 18 },
     { header: 'Wage Credits Deducted (₹)', key: 'wageCredits', width: 24 },
+    { header: 'Advance Repaid (₹)', key: 'advanceRepayments', width: 18 },
     { header: 'Net Salaries (₹)', key: 'netSalaries', width: 18 },
     { header: 'Site Expenses (₹)', key: 'siteExpenses', width: 18 },
     { header: 'P&L (Without Gen Exp) (₹)', key: 'pnlWithoutGenExp', width: 24 },
     { header: 'General Expenses (₹)', key: 'generalExpenses', width: 20 },
-    { header: 'Total Outflows (₹)', key: 'totalExpenses', width: 18 },
+    { header: 'Total Expenses (₹)', key: 'totalExpenses', width: 18 },
     { header: 'P&L (With Gen Exp) (₹)', key: 'pnlWithGenExp', width: 24 },
     { header: 'Status', key: 'status', width: 14 }
   ], []);
@@ -114,7 +123,7 @@ const MonthlyPnLPage = () => {
                 Monthly Profit & Loss
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 font-medium">
-                Historical monthly project site margin vs comprehensive net profit
+                Monthly Total Sales minus Expenses (Site Margin vs Full Net Profit)
               </p>
             </div>
           </div>
@@ -190,7 +199,7 @@ const MonthlyPnLPage = () => {
                 {formatINR(totalNetProfitWithoutGen)}
               </h2>
               <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
-                Income − (Purchases + Wages + Site Exp)
+                Total Sales − (Purchases + Wages + Site Exp)
               </p>
             </div>
           </div>
@@ -232,7 +241,7 @@ const MonthlyPnLPage = () => {
                 {formatINR(totalNetProfitWithGen)}
               </h2>
               <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">
-                Full Net Profit after Workshop/Office Overheads
+                Total Sales − All Expenses (incl. General Overheads)
               </p>
             </div>
           </div>
@@ -270,12 +279,24 @@ const MonthlyPnLPage = () => {
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-800/50 text-[11px] font-extrabold uppercase tracking-wider text-slate-500 dark:text-slate-400">
                   <th className="py-3 px-4 w-12 text-center">#</th>
                   <th className="py-3 px-4">Month</th>
+                  <th className="py-3 px-4 text-right">
+                    <div>Total Sales</div>
+                    <div className="text-[9.5px] font-semibold text-blue-600 dark:text-blue-400 normal-case">
+                      Billed Sales + Addl.
+                    </div>
+                  </th>
+                  <th className="py-3 px-4 text-right">
+                    <div>Total Expenses</div>
+                    <div className="text-[9.5px] font-semibold text-slate-500 dark:text-slate-400 normal-case">
+                      Site + General Costs
+                    </div>
+                  </th>
                   
                   {/* Column 1: P&L (Without General Expense) */}
                   <th className="py-3 px-5 text-right">
                     <div>P&L (Without Gen. Exp)</div>
                     <div className="text-[9.5px] font-semibold text-emerald-600 dark:text-emerald-400 normal-case">
-                      Includes Site Expenses
+                      Sales − Site Costs
                     </div>
                   </th>
 
@@ -283,7 +304,7 @@ const MonthlyPnLPage = () => {
                   <th className="py-3 px-5 text-right">
                     <div>P&L (With Gen. Exp)</div>
                     <div className="text-[9.5px] font-semibold text-indigo-600 dark:text-indigo-400 normal-case">
-                      Full Net Profit
+                      Sales − Total Expenses
                     </div>
                   </th>
 
@@ -318,6 +339,26 @@ const MonthlyPnLPage = () => {
                           <span className="font-bold text-slate-900 dark:text-white">
                             {item.monthName}
                           </span>
+                        </div>
+                      </td>
+
+                      {/* Total Sales */}
+                      <td className="py-3.5 px-4 text-right">
+                        <span className="font-mono font-bold text-sm text-blue-700 dark:text-blue-400">
+                          {formatCurrency(item.salesTotal ?? item.incomeTotal)}
+                        </span>
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          Collected: {formatCurrency(item.cashCollectedTotal)}
+                        </div>
+                      </td>
+
+                      {/* Total Expenses */}
+                      <td className="py-3.5 px-4 text-right">
+                        <span className="font-mono font-bold text-sm text-slate-700 dark:text-slate-300">
+                          {formatCurrency(item.totalExpenses)}
+                        </span>
+                        <div className="text-[10px] text-slate-400 mt-0.5">
+                          Site Cost: {formatCurrency(item.totalSiteDirectCosts)}
                         </div>
                       </td>
 

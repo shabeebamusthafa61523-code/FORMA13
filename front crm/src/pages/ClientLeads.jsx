@@ -1686,7 +1686,7 @@ export default function ClientLeads() {
                     {(['confirm', 'confirmed', 'converted'].includes(String(selectedLeadDetails.status || '').toLowerCase()) || selectedLeadDetails.convertedToClient) && (
                       <span className="px-2.5 py-1 text-xs font-bold rounded-lg bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30 flex items-center gap-1">
                         <CheckCircle2 size={12} className="text-emerald-600 dark:text-emerald-400" />
-                        In Clients & Workspace
+                        In Clients &amp; Workspace{selectedLeadDetails.convertedAt ? ` • Confirmed ${formatDate(selectedLeadDetails.convertedAt)}` : ''}
                       </span>
                     )}
                     {selectedLeadDetails.priority && (

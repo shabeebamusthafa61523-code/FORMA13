@@ -17,6 +17,13 @@ import SupplierCredit from '../models/supplierCredit.model.js';
 import FabricationJob from '../models/fabricationJob.model.js';
 import AdditionalIncome from '../models/additionalIncome.model.js';
 import AppSetting from '../models/appSetting.model.js';
+import EmployeeAdvance from '../models/employeeAdvance.model.js';
+import {
+  syncSalaryAdvanceRecovery,
+  deleteAdvanceRecoveryBySalaryId,
+  deleteAdvanceRecoveryByWageId,
+  getEmployeePendingAdvanceSummary
+} from '../services/employeeAdvance.service.js';
 import { sendEmail } from '../services/emailService.js';
 
 const DEFAULT_CATEGORIES = [
@@ -39,6 +46,20 @@ const isUnsettledPurchaseCredit = (e) => (
   (/credit/i.test(e.paymentMode || '') && e.status !== 'APPROVED') ||
   e.status === 'PENDING'
 );
+
+/**
+ * Matches SalesTab.jsx active sales filter: excludes proforma quotes & invoice-less direct receipts.
+ */
+const isSalesRecord = (inc) => {
+  if (!inc || inc.isDirectReceipt) return false;
+  if (String(inc.status || '').toLowerCase() === 'proforma') return false;
+  const hasInvoiceNo = Boolean(
+    (inc.referenceNo && String(inc.referenceNo).trim() && String(inc.referenceNo).trim() !== '-') ||
+    (inc.invoiceNo && String(inc.invoiceNo).trim())
+  );
+  if (!hasInvoiceNo && inc.receiptNo) return false;
+  return true;
+};
 
 /**
  * Auto-seed default master expense categories if none exist
@@ -523,16 +544,43 @@ export const deleteExpense = async (req, res) => {
       return res.status(404).json({ success: false, message: 'Expense not found.' });
     }
 
-    // If linked to a salary payment, unlink or restrict delete
-    if (expense.salaryPaymentId) {
-      await SalaryPayment.findByIdAndDelete(expense.salaryPaymentId);
+    // Handle linked EmployeeAdvance safely (prevent deleting advance if partially recovered)
+    if (expense.syncSource?.module === 'EmployeeAdvance') {
+      const advEntry = await EmployeeAdvance.findOne({ linkedExpenseId: expense._id });
+      if (advEntry) {
+        const advSummary = await getEmployeePendingAdvanceSummary({
+          employeeId: advEntry.employee,
+          employeeName: advEntry.employeeName
+        });
+        if (advSummary.pendingBalance + 0.01 < Number(advEntry.amount || 0)) {
+          const recovered = Math.round((Number(advEntry.amount || 0) - advSummary.pendingBalance) * 100) / 100;
+          return res.status(400).json({
+            success: false,
+            message: `Cannot delete this Employee Advance expense because ₹${recovered.toLocaleString('en-IN')} has already been recovered in wages/repayments.`
+          });
+        }
+        await EmployeeAdvance.findByIdAndDelete(advEntry._id);
+      }
     }
 
+    // Clean up linked SalaryPayment (and any advance recovery tied to that payslip)
+    if (expense.salaryPaymentId) {
+      await SalaryPayment.findByIdAndDelete(expense.salaryPaymentId);
+      await deleteAdvanceRecoveryBySalaryId(expense.salaryPaymentId);
+    }
+
+    // Clean up linked FabricationJob purchase/expense or daily wage and recalculate job financials
     if (expense.syncSource?.fabricationJobId && expense.syncSource?.fabricationItemId) {
-      await FabricationJob.findOneAndUpdate(
-        { jobId: expense.syncSource.fabricationJobId },
-        { $pull: { purchasesAndExpenses: { _id: expense.syncSource.fabricationItemId } } }
-      );
+      const fabJob = await FabricationJob.findOne({ jobId: expense.syncSource.fabricationJobId });
+      if (fabJob) {
+        if (expense.type === 'Salary') {
+          fabJob.dailyWages.pull(expense.syncSource.fabricationItemId);
+          await deleteAdvanceRecoveryByWageId(expense.syncSource.fabricationItemId);
+        } else {
+          fabJob.purchasesAndExpenses.pull(expense.syncSource.fabricationItemId);
+        }
+        await fabJob.save();
+      }
     }
 
     await Expense.findByIdAndDelete(id);
@@ -732,6 +780,13 @@ export const createSalaryPayment = async (req, res) => {
     salaryPayment.expenseId = autoExpense._id;
     await salaryPayment.save();
 
+    // Sync Advance Recovery if advanceSalary > 0
+    await syncSalaryAdvanceRecovery({
+      salaryPayment,
+      recordedBy: req.user?.id || null,
+      recordedByName: addedByName
+    });
+
     return res.status(201).json({
       success: true,
       message: 'Salary payment recorded and auto expense entry created successfully.',
@@ -823,6 +878,12 @@ export const updateSalaryPayment = async (req, res) => {
       );
     }
 
+    await syncSalaryAdvanceRecovery({
+      salaryPayment: payment,
+      recordedBy: req.user?.id || null,
+      recordedByName: req.user?.name || req.user?.email || ''
+    });
+
     return res.status(200).json({
       success: true,
       message: 'Salary payment record updated successfully.',
@@ -850,6 +911,11 @@ export const deleteSalaryPayment = async (req, res) => {
     }
 
     await SalaryPayment.findByIdAndDelete(id);
+    if (payment.syncSource?.module === 'EmployeeAdvance') {
+      await EmployeeAdvance.deleteMany({ linkedSalaryPaymentId: id });
+    } else {
+      await deleteAdvanceRecoveryBySalaryId(id);
+    }
 
     return res.status(200).json({
       success: true,
@@ -940,7 +1006,7 @@ export const getCashBook = async (req, res) => {
           billNo: e.billNo || '',
           syncSource: e.syncSource || null
         };
-      });
+      }).filter(e => Number(e.amount || 0) > 0);
 
       if (entryType === 'PURCHASE') {
         expenses = expenses.filter(e => e.isPurchase);
@@ -1030,6 +1096,38 @@ export const getCashBook = async (req, res) => {
       }));
 
       incomes = [...incomes, ...aiEntries];
+
+      // Also query Direct Employee Advance Repayments (cash/UPI returned directly)
+      const advRepayQuery = { type: 'DIRECT_REPAYMENT' };
+      if (paymentMode) {
+        if (paymentMode === 'UPI_BANK' || paymentMode === 'UPI/BANK') {
+          advRepayQuery.paymentMode = { $in: ['UPI', 'Bank', 'Bank Transfer', 'upi', 'bank'] };
+        } else if (paymentMode === 'Cash' || paymentMode === 'CASH') {
+          advRepayQuery.paymentMode = { $regex: '^cash$', $options: 'i' };
+        } else {
+          advRepayQuery.paymentMode = paymentMode;
+        }
+      }
+      if (startDate || endDate) {
+        advRepayQuery.date = incomeQuery.date;
+      }
+      const advRepayments = await EmployeeAdvance.find(advRepayQuery).sort({ date: -1, createdAt: -1 }).lean();
+      const advRepayEntries = advRepayments.map(adv => ({
+        _id: adv._id,
+        entryType: 'INCOME',
+        isPurchase: false,
+        type: 'Advance Repayment',
+        categoryName: 'Employee Advance Repayment',
+        paidTo: adv.employeeName,
+        paymentMode: adv.paymentMode || 'Cash',
+        amount: Number(adv.amount) || 0,
+        billedAmount: Number(adv.amount) || 0,
+        status: 'Received',
+        date: adv.date || adv.createdAt,
+        referenceNo: adv.referenceNo || '',
+        description: adv.notes ? `Advance Repayment (${adv.employeeName}) - ${adv.notes}` : `Advance Repayment: ${adv.employeeName}`
+      }));
+      incomes = [...incomes, ...advRepayEntries];
     }
 
     // Combine and sort by date descending
@@ -1095,29 +1193,65 @@ export const getCashBook = async (req, res) => {
 // LIQUID POSITION SETTING CONTROLLERS
 // ==========================================
 
+const resolveLiquidBalances = async (reportData) => {
+  const retainedSurplus = Number(reportData?.summary?.retainedSurplus || 0);
+  const rawLedgerCash = Number(reportData?.summary?.rawLedgerCash || 0);
+
+  const [offsetSetting, legacyCashSetting] = await Promise.all([
+    AppSetting.findOne({ key: 'cashAdjustmentOffset' }),
+    AppSetting.findOne({ key: 'currentCashInHand' })
+  ]);
+
+  let cashOffset = 0;
+  if (offsetSetting && typeof offsetSetting.value === 'number' && !isNaN(offsetSetting.value)) {
+    cashOffset = Number(offsetSetting.value);
+  } else if (legacyCashSetting && typeof legacyCashSetting.value === 'number' && !isNaN(legacyCashSetting.value)) {
+    // One-time seamless migration from static currentCashInHand to reconciliation offset
+    cashOffset = Math.round((Number(legacyCashSetting.value) - rawLedgerCash) * 100) / 100;
+    await AppSetting.findOneAndUpdate(
+      { key: 'cashAdjustmentOffset' },
+      {
+        value: cashOffset,
+        updatedAt: new Date(),
+        description: 'Reconciliation offset applied on top of ledger Cash balance so future Cash & Bank transactions track independently'
+      },
+      { upsert: true, returnDocument: 'after' }
+    );
+  }
+
+  const cashAmount = Math.round((rawLedgerCash + cashOffset) * 100) / 100;
+  const bankAmount = Math.round((retainedSurplus - cashAmount) * 100) / 100;
+  const totalLiquid = Math.round((cashAmount + bankAmount) * 100) / 100;
+
+  return {
+    cashAmount,
+    bankAmount,
+    totalLiquid,
+    retainedSurplus,
+    rawLedgerCash,
+    cashAdjustmentOffset: cashOffset
+  };
+};
+
 export const getLiquidPositionSetting = async (req, res) => {
   try {
-    const cashSetting = await AppSetting.findOne({ key: 'currentCashInHand' });
-    const bankSetting = await AppSetting.findOne({ key: 'currentBankInHand' });
-    const cashAmount = cashSetting ? Number(cashSetting.value) : 63100;
-    const bankAmount = bankSetting ? Number(bankSetting.value) : 71447;
-    const totalLiquid = cashAmount + bankAmount;
+    const reportData = await computeTotalReportData();
+    const balances = await resolveLiquidBalances(reportData);
 
     return res.status(200).json({
       success: true,
-      amount: cashAmount,
-      cashAmount,
-      bankAmount,
-      totalLiquid
+      amount: balances.cashAmount,
+      ...balances
     });
   } catch (err) {
     return res.status(500).json({
       success: false,
       message: err.message,
-      amount: 63100,
-      cashAmount: 63100,
-      bankAmount: 71447,
-      totalLiquid: 134547
+      amount: 0,
+      cashAmount: 0,
+      bankAmount: 0,
+      totalLiquid: 0,
+      retainedSurplus: 0
     });
   }
 };
@@ -1125,41 +1259,56 @@ export const getLiquidPositionSetting = async (req, res) => {
 export const updateLiquidPositionSetting = async (req, res) => {
   try {
     const { amount, cashAmount, bankAmount, type } = req.body;
+    const reportData = await computeTotalReportData();
+    const retainedSurplus = Number(reportData?.summary?.retainedSurplus || 0);
+    const rawLedgerCash = Number(reportData?.summary?.rawLedgerCash || 0);
 
-    let updatedCash = null;
-    let updatedBank = null;
+    let finalCash = 0;
+    let finalBank = 0;
 
     if (type === 'bank' || bankAmount !== undefined) {
-      const bVal = Number(bankAmount !== undefined ? bankAmount : amount) || 0;
-      const bSet = await AppSetting.findOneAndUpdate(
-        { key: 'currentBankInHand' },
-        { value: bVal, updatedAt: new Date(), description: 'Current in-hand UPI / Bank transfer balance' },
-        { upsert: true, returnDocument: 'after' }
-      );
-      updatedBank = bSet.value;
+      finalBank = Math.round((Number(bankAmount !== undefined ? bankAmount : amount) || 0) * 100) / 100;
+      finalCash = Math.round((retainedSurplus - finalBank) * 100) / 100;
+    } else {
+      finalCash = Math.round((Number(cashAmount !== undefined ? cashAmount : amount) || 0) * 100) / 100;
+      finalBank = Math.round((retainedSurplus - finalCash) * 100) / 100;
     }
 
-    if (type === 'cash' || cashAmount !== undefined || (type !== 'bank' && bankAmount === undefined && amount !== undefined)) {
-      const cVal = Number(cashAmount !== undefined ? cashAmount : amount) || 0;
-      const cSet = await AppSetting.findOneAndUpdate(
+    const cashOffset = Math.round((finalCash - rawLedgerCash) * 100) / 100;
+
+    await Promise.all([
+      AppSetting.findOneAndUpdate(
+        { key: 'cashAdjustmentOffset' },
+        {
+          value: cashOffset,
+          updatedAt: new Date(),
+          description: 'Reconciliation offset applied on top of ledger Cash balance'
+        },
+        { upsert: true, returnDocument: 'after' }
+      ),
+      AppSetting.findOneAndUpdate(
         { key: 'currentCashInHand' },
-        { value: cVal, updatedAt: new Date(), description: 'Current physical cash in hand' },
+        { value: finalCash, updatedAt: new Date(), description: 'Latest reconciled physical cash in hand' },
         { upsert: true, returnDocument: 'after' }
-      );
-      updatedCash = cSet.value;
-    }
+      ),
+      AppSetting.findOneAndUpdate(
+        { key: 'currentBankInHand' },
+        { value: finalBank, updatedAt: new Date(), description: 'Latest reconciled cash in Bank / UPI' },
+        { upsert: true, returnDocument: 'after' }
+      )
+    ]);
 
-    const cSetting = await AppSetting.findOne({ key: 'currentCashInHand' });
-    const bSetting = await AppSetting.findOne({ key: 'currentBankInHand' });
-    const finalCash = cSetting ? Number(cSetting.value) : 63100;
-    const finalBank = bSetting ? Number(bSetting.value) : 71447;
+    const totalLiquid = Math.round((finalCash + finalBank) * 100) / 100;
 
     return res.status(200).json({
       success: true,
-      amount: updatedCash !== null ? updatedCash : finalCash,
+      amount: finalCash,
       cashAmount: finalCash,
       bankAmount: finalBank,
-      totalLiquid: finalCash + finalBank
+      totalLiquid,
+      retainedSurplus,
+      rawLedgerCash,
+      cashAdjustmentOffset: cashOffset
     });
   } catch (err) {
     return res.status(500).json({ success: false, message: err.message });
@@ -1480,12 +1629,13 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
     const { year } = req.query;
     const filterYear = year && year !== 'all' ? parseInt(year, 10) : null;
 
-    const [expenses, incomes, supplierCredits, jobsWithCredits, additionalIncomes] = await Promise.all([
+    const [expenses, incomes, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments] = await Promise.all([
       Expense.find({ status: { $ne: 'rejected' } }).lean(),
-      Income.find({}).lean(),
+      Income.find({ isDeleted: { $ne: true }, status: { $ne: 'Inactive' } }).lean(),
       SupplierCredit.find({}).lean(),
       FabricationJob.find({ 'wageCredits.0': { $exists: true } }, 'wageCredits').lean(),
-      AdditionalIncome.find({ isDeleted: { $ne: true } }).lean()
+      AdditionalIncome.find({ isDeleted: { $ne: true } }).lean(),
+      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT' }).lean()
     ]);
 
     const monthNames = [
@@ -1545,6 +1695,10 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
           year: y,
           month: m,
           monthName: `${monthNames[m - 1]} ${y}`,
+          salesTotal: 0,
+          salesInvoicesTotal: 0,
+          additionalIncomeTotal: 0,
+          cashCollectedTotal: 0,
           incomeTotal: 0,
           grossPurchases: 0,
           supplierCredits: 0,
@@ -1566,13 +1720,18 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
       return monthsMap[key];
     };
 
-    // 1. Incomes
+    // 1. Total Sales (billed Sales Invoices matching /accounts/sales) + Cash Collected info
     incomes.forEach(inc => {
       const date = inc.date || inc.createdAt;
       const key = getMonthKey(date);
       if (key) {
         const m = initMonth(key);
-        m.incomeTotal += getPaidIncomeAmt(inc);
+        m.cashCollectedTotal += getPaidIncomeAmt(inc);
+        if (isSalesRecord(inc)) {
+          const billedAmt = Number(inc.totalAmount !== undefined && inc.totalAmount !== null ? inc.totalAmount : inc.amount) || 0;
+          m.salesInvoicesTotal += billedAmt;
+          m.salesTotal += billedAmt;
+        }
       }
     });
 
@@ -1582,7 +1741,10 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
       const key = getMonthKey(date);
       if (key) {
         const m = initMonth(key);
-        m.incomeTotal += (Number(ai.amount) || 0);
+        const amt = Number(ai.amount) || 0;
+        m.additionalIncomeTotal += amt;
+        m.salesTotal += amt;
+        m.cashCollectedTotal += amt;
       }
     });
 
@@ -1630,22 +1792,37 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
       });
     });
 
+    // 3C. Direct Employee Advance Repayments (restore salary outflow)
+    (directAdvanceRepayments || []).forEach(adv => {
+      const date = adv.date || adv.createdAt;
+      const key = getMonthKey(date);
+      if (key) {
+        const m = initMonth(key);
+        m.advanceRepayments = (m.advanceRepayments || 0) + (Number(adv.amount) || 0);
+      }
+    });
+
     // 4. Calculate Net Profit & Loss (With & Without General Overheads)
     const resultList = Object.keys(monthsMap)
       .sort((a, b) => b.localeCompare(a))
       .map(key => {
         const item = monthsMap[key];
+        item.salesTotal = Math.round(item.salesTotal * 100) / 100;
+        item.salesInvoicesTotal = Math.round(item.salesInvoicesTotal * 100) / 100;
+        item.additionalIncomeTotal = Math.round(item.additionalIncomeTotal * 100) / 100;
+        item.cashCollectedTotal = Math.round(item.cashCollectedTotal * 100) / 100;
+        item.incomeTotal = item.salesTotal;
         item.netPurchases = Math.max(0, item.grossPurchases - item.supplierCredits);
-        item.netSalaries = Math.max(0, item.salaries - (item.wageCredits || 0));
+        item.netSalaries = Math.max(0, item.salaries - (item.wageCredits || 0) - (item.advanceRepayments || 0));
         
         // Site Operational Direct Costs = Net Purchases + Net Salaries + Direct Site Expenses
-        item.totalSiteDirectCosts = item.netPurchases + item.netSalaries + (item.siteExpenses || 0);
-        item.pnlWithoutGeneralExpense = Math.round((item.incomeTotal - item.totalSiteDirectCosts) * 100) / 100;
+        item.totalSiteDirectCosts = Math.round((item.netPurchases + item.netSalaries + (item.siteExpenses || 0)) * 100) / 100;
+        item.pnlWithoutGeneralExpense = Math.round((item.salesTotal - item.totalSiteDirectCosts) * 100) / 100;
         item.siteStatus = item.pnlWithoutGeneralExpense >= 0 ? 'Profit' : 'Loss';
 
         // Total Company Costs = Site Direct Costs + General Overhead Expenses
-        item.totalExpenses = item.totalSiteDirectCosts + (item.generalExpenses || 0);
-        item.pnlWithGeneralExpense = Math.round((item.incomeTotal - item.totalExpenses) * 100) / 100;
+        item.totalExpenses = Math.round((item.totalSiteDirectCosts + (item.generalExpenses || 0)) * 100) / 100;
+        item.pnlWithGeneralExpense = Math.round((item.salesTotal - item.totalExpenses) * 100) / 100;
         item.netProfit = item.pnlWithGeneralExpense;
         item.status = item.pnlWithGeneralExpense >= 0 ? 'Profit' : 'Loss';
         
@@ -1774,208 +1951,297 @@ export const getSalaryReport = async (req, res) => {
   }
 };
 
-export const getTotalReport = async (req, res) => {
-  try {
-    const [expenses, incomes, capitals, obRecord, allCategories, salaryPayments, vendors, jobs, supplierPayments, supplierCredits, additionalIncomes] = await Promise.all([
-      Expense.find().sort({ date: -1 }),
-      Income.find().sort({ date: -1 }),
-      Capital.find().sort({ date: -1 }),
-      OpeningBalance.findOne().sort({ updatedAt: -1 }),
-      ExpenseCategory.find(),
-      SalaryPayment.find().populate('employee', 'name email designation department salary employeeId').sort({ paymentDate: -1 }),
-      Vendor.find({ isActive: true }).sort({ name: 1 }).lean(),
-      FabricationJob.find({ $or: [{ 'purchasesAndExpenses.0': { $exists: true } }, { 'wageCredits.0': { $exists: true } }] }, { purchasesAndExpenses: 1, wageCredits: 1 }).lean(),
-      SupplierPayment.find({}).lean(),
-      SupplierCredit.find({}).lean(),
-      AdditionalIncome.find({ isDeleted: { $ne: true } }).sort({ date: -1 }).lean()
-    ]);
+/**
+ * Computes authoritative all-time financial summary directly from MongoDB collections.
+ * Shared by getTotalReport and liquid position endpoints so retainedSurplus is always consistent.
+ */
+const computeTotalReportData = async () => {
+  const [expenses, incomes, capitals, obRecord, allCategories, salaryPayments, vendors, jobs, supplierPayments, supplierCredits, additionalIncomes, employeeAdvances] = await Promise.all([
+    Expense.find().sort({ date: -1 }),
+    Income.find().sort({ date: -1 }),
+    Capital.find().sort({ date: -1 }),
+    OpeningBalance.findOne().sort({ updatedAt: -1 }),
+    ExpenseCategory.find(),
+    SalaryPayment.find().populate('employee', 'name email designation department salary employeeId').sort({ paymentDate: -1 }),
+    Vendor.find({ isActive: true }).sort({ name: 1 }).lean(),
+    FabricationJob.find({ $or: [{ 'purchasesAndExpenses.0': { $exists: true } }, { 'wageCredits.0': { $exists: true } }] }, { purchasesAndExpenses: 1, wageCredits: 1 }).lean(),
+    SupplierPayment.find({}).lean(),
+    SupplierCredit.find({}).lean(),
+    AdditionalIncome.find({ isDeleted: { $ne: true } }).sort({ date: -1 }).lean(),
+    EmployeeAdvance.find({}).lean()
+  ]);
 
-    const incomeOpeningBalance = obRecord ? (obRecord.incomeAmount ?? obRecord.amount ?? 0) : 0;
-    const baseExpenseOpeningBalance = obRecord ? (obRecord.expenseAmount ?? 0) : 0;
-    const categoryOpeningBalanceTotal = allCategories.reduce((sum, c) => sum + (Number(c.openingBalance) || 0), 0);
-    const expenseOpeningBalance = baseExpenseOpeningBalance + categoryOpeningBalanceTotal;
+  const incomeOpeningBalance = obRecord ? (obRecord.incomeAmount ?? obRecord.amount ?? 0) : 0;
+  const baseExpenseOpeningBalance = obRecord ? (obRecord.expenseAmount ?? 0) : 0;
+  const categoryOpeningBalanceTotal = allCategories.reduce((sum, c) => sum + (Number(c.openingBalance) || 0), 0);
+  const expenseOpeningBalance = baseExpenseOpeningBalance + categoryOpeningBalanceTotal;
 
-    const getPaidIncomeAmt = (inc) => {
-      let paid = 0;
-      if (Array.isArray(inc.payments) && inc.payments.length > 0) {
-        paid = inc.payments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
-      }
-      if (paid <= 0 && typeof inc.receiptAmount === 'number' && inc.receiptAmount > 0) {
-        paid = inc.receiptAmount;
-      }
-      if (paid <= 0 && (inc.status || '').toLowerCase() === 'paid') {
-        paid = parseFloat(inc.totalAmount || inc.amount || 0);
-      }
-      return paid;
-    };
+  const getPaidIncomeAmt = (inc) => {
+    let paid = 0;
+    if (Array.isArray(inc.payments) && inc.payments.length > 0) {
+      paid = inc.payments.reduce((sum, p) => sum + (parseFloat(p.amount) || 0), 0);
+    }
+    if (paid <= 0 && typeof inc.receiptAmount === 'number' && inc.receiptAmount > 0) {
+      paid = inc.receiptAmount;
+    }
+    if (paid <= 0 && (inc.status || '').toLowerCase() === 'paid') {
+      paid = parseFloat(inc.totalAmount || inc.amount || 0);
+    }
+    return paid;
+  };
 
-    // 1. Incomes
-    const totalAdditionalIncome = (additionalIncomes || []).reduce((sum, ai) => sum + (Number(ai.amount) || 0), 0);
-    const primaryIncome = incomes.reduce((sum, i) => sum + getPaidIncomeAmt(i), 0);
-    const totalIncome = primaryIncome + totalAdditionalIncome;
-    const totalBilledIncome = incomes.reduce((sum, i) => sum + (Number(i.totalAmount || i.amount) || 0), 0) + totalAdditionalIncome;
+  // 1. Incomes
+  const totalAdditionalIncome = (additionalIncomes || []).reduce((sum, ai) => sum + (Number(ai.amount) || 0), 0);
+  const primaryIncome = incomes.reduce((sum, i) => sum + getPaidIncomeAmt(i), 0);
+  const totalIncome = primaryIncome + totalAdditionalIncome;
+  const totalBilledIncome = incomes.reduce((sum, i) => sum + (Number(i.totalAmount || i.amount) || 0), 0) + totalAdditionalIncome;
 
-    // 2. Capital Inflows
-    const totalCapital = capitals.reduce((sum, cap) => sum + (Number(cap.totalCapital || 0) || (Number(cap.amount || 0) + Number(cap.openingBalance || 0))), 0);
+  // 2. Capital Inflows
+  const totalCapital = capitals.reduce((sum, cap) => sum + (Number(cap.totalCapital || 0) || (Number(cap.amount || 0) + Number(cap.openingBalance || 0))), 0);
 
-    // 3. Outflows & Expenses
-    const isOwnerDrawing = (e) => {
-      const cat = String(e.categoryName || '').toLowerCase();
-      const desc = String(e.description || '').toLowerCase();
-      return cat.includes('owner drawing') || cat.includes('partner drawing') || desc.includes('[owner 1]') || desc.includes('[owner 2]');
-    };
+  // 3. Outflows & Expenses
+  const isOwnerDrawing = (e) => {
+    const cat = String(e.categoryName || '').toLowerCase();
+    const desc = String(e.description || '').toLowerCase();
+    return cat.includes('owner drawing') || cat.includes('partner drawing') || desc.includes('[owner 1]') || desc.includes('[owner 2]');
+  };
 
-    const isPur = (e) => {
-      const cat = String(e.categoryName || '').toLowerCase();
-      return e.isPurchase || cat.includes('purchase') || cat.includes('inventory');
-    };
+  const isPur = (e) => {
+    const cat = String(e.categoryName || '').toLowerCase();
+    return e.isPurchase || cat.includes('purchase') || cat.includes('inventory');
+  };
 
-    const isSalary = (e) => e.type === 'Salary' || String(e.categoryName || '').toLowerCase() === 'salary';
+  const isSalary = (e) => e.type === 'Salary' || String(e.categoryName || '').toLowerCase() === 'salary';
 
-    const drawingExpenses = expenses.filter(isOwnerDrawing);
-    const purchaseExpenses = expenses.filter(e => !isOwnerDrawing(e) && isPur(e));
-    const salaryExpenses = expenses.filter(e => !isOwnerDrawing(e) && isSalary(e));
-    const generalExpenses = expenses.filter(e => !isOwnerDrawing(e) && !isPur(e) && !isSalary(e));
+  const drawingExpenses = expenses.filter(isOwnerDrawing);
+  const purchaseExpenses = expenses.filter(e => !isOwnerDrawing(e) && isPur(e));
+  const salaryExpenses = expenses.filter(e => !isOwnerDrawing(e) && isSalary(e));
+  const generalExpenses = expenses.filter(e => !isOwnerDrawing(e) && !isPur(e) && !isSalary(e));
 
-    const totalOwnerDrawings = drawingExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-    const ownerDrawingTotal = totalOwnerDrawings;
-    const purchaseTotal = purchaseExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const totalOwnerDrawings = drawingExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const ownerDrawingTotal = totalOwnerDrawings;
+  const purchaseTotal = purchaseExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
-    const salaryPaymentsTotal = salaryPayments.reduce((sum, p) => {
-      const netPaid = p.paidAmount !== undefined ? p.paidAmount : (p.customNetPay !== undefined ? p.customNetPay : p.basicSalary);
-      return sum + (Number(netPaid) || 0);
-    }, 0);
-    const salaryTotal = salaryPaymentsTotal > 0 ? salaryPaymentsTotal : salaryExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const salaryPaymentsTotal = salaryPayments.reduce((sum, p) => {
+    const netPaid = p.paidAmount !== undefined ? p.paidAmount : (p.customNetPay !== undefined ? p.customNetPay : p.basicSalary);
+    return sum + (Number(netPaid) || 0);
+  }, 0);
+  const salaryTotal = salaryPaymentsTotal > 0 ? salaryPaymentsTotal : salaryExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
-    const generalExpenseTotal = generalExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const generalExpenseTotal = generalExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
-    // 4. Supplier Credit (Accounts Payable)
-    const paymentsByVendor = {};
-    supplierPayments.forEach(p => {
-      const vId = String(p.vendor);
-      paymentsByVendor[vId] = (paymentsByVendor[vId] || 0) + Number(p.amount || 0);
-    });
+  // 4. Supplier Credit (Accounts Payable)
+  const paymentsByVendor = {};
+  supplierPayments.forEach(p => {
+    const vId = String(p.vendor);
+    paymentsByVendor[vId] = (paymentsByVendor[vId] || 0) + Number(p.amount || 0);
+  });
 
-    const creditsByVendor = {};
-    supplierCredits.forEach(c => {
-      const vId = String(c.vendor);
-      creditsByVendor[vId] = (creditsByVendor[vId] || 0) + Number(c.amount || 0);
-    });
+  const creditsByVendor = {};
+  supplierCredits.forEach(c => {
+    const vId = String(c.vendor);
+    creditsByVendor[vId] = (creditsByVendor[vId] || 0) + Number(c.amount || 0);
+  });
 
-    const vendorStats = {};
-    vendors.forEach(v => {
-      vendorStats[String(v._id)] = { count: 0, totalAmount: 0, creditPurchases: 0 };
-    });
+  const vendorStats = {};
+  vendors.forEach(v => {
+    vendorStats[String(v._id)] = { count: 0, totalAmount: 0, creditPurchases: 0 };
+  });
 
-    jobs.forEach(job => {
-      (job.purchasesAndExpenses || []).forEach(item => {
-        const vName = (item.vendorName || '').toLowerCase().trim();
-        if (!vName) return;
-        vendors.forEach(v => {
-          const matchName = v.name.toLowerCase().trim();
-          if (vName.includes(matchName) || matchName.includes(vName)) {
-            const stats = vendorStats[String(v._id)];
-            if (stats) {
-              const amt = Number(item.amount || 0);
-              stats.count += 1;
-              stats.totalAmount += amt;
-              const isCredit = item.paymentMode === 'Credit/Pay Later' || item.isCreditPurchase || Boolean(item.creditSettlement?.isSettled);
-              if (isCredit) {
-                stats.creditPurchases += amt;
-              }
+  jobs.forEach(job => {
+    (job.purchasesAndExpenses || []).forEach(item => {
+      const vName = (item.vendorName || '').toLowerCase().trim();
+      if (!vName) return;
+      vendors.forEach(v => {
+        const matchName = v.name.toLowerCase().trim();
+        if (vName.includes(matchName) || matchName.includes(vName)) {
+          const stats = vendorStats[String(v._id)];
+          if (stats) {
+            const amt = Number(item.amount || 0);
+            stats.count += 1;
+            stats.totalAmount += amt;
+            const isCredit = item.paymentMode === 'Credit/Pay Later' || item.isCreditPurchase || Boolean(item.creditSettlement?.isSettled);
+            if (isCredit) {
+              stats.creditPurchases += amt;
             }
           }
-        });
+        }
       });
     });
+  });
 
-    let supplierCreditTotal = 0;
-    const enrichedVendors = vendors.map(v => {
-      const vId = String(v._id);
-      const ob = Number(v.openingBalance || 0);
-      const stats = vendorStats[vId] || { count: 0, totalAmount: 0, creditPurchases: 0 };
-      const totalPaid = paymentsByVendor[vId] || 0;
-      const directCredit = creditsByVendor[vId] || 0;
-      const totalCreditPurchases = stats.creditPurchases + directCredit;
-      const balance = (ob + totalCreditPurchases) - totalPaid;
-      if (balance > 0) {
-        supplierCreditTotal += balance;
+  let supplierCreditTotal = 0;
+  const enrichedVendors = vendors.map(v => {
+    const vId = String(v._id);
+    const ob = Number(v.openingBalance || 0);
+    const stats = vendorStats[vId] || { count: 0, totalAmount: 0, creditPurchases: 0 };
+    const totalPaid = paymentsByVendor[vId] || 0;
+    const directCredit = creditsByVendor[vId] || 0;
+    const totalCreditPurchases = stats.creditPurchases + directCredit;
+    const balance = (ob + totalCreditPurchases) - totalPaid;
+    if (balance > 0) {
+      supplierCreditTotal += balance;
+    }
+    return {
+      ...v,
+      creditBalance: balance,
+      totalPaidAmount: totalPaid,
+      creditPurchasesAmount: totalCreditPurchases
+    };
+  });
+
+  // 5. Operating Outflows & Profits (Credit value minused from total expenses)
+  const purchaseCreditTotal = purchaseExpenses
+    .filter(isUnsettledPurchaseCredit)
+    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const directCreditTotal = supplierCredits.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
+  const vendorOpeningCreditTotal = 0;
+  const totalVendorCredit = directCreditTotal + purchaseCreditTotal;
+  const totalPurchases = Math.max(0, purchaseTotal - totalVendorCredit);
+  const totalWageCreditAll = (jobs || []).reduce((sum, j) => sum + (j.wageCredits || []).reduce((s, c) => s + (Number(c.amount) || 0), 0), 0);
+  let employeeAdvanceGivenTotal = 0;
+  let employeeAdvanceRecoveredTotal = 0;
+  let directAdvanceRepaymentTotal = 0;
+  (employeeAdvances || []).forEach(adv => {
+    const amt = Number(adv.amount || 0);
+    if (adv.type === 'ADVANCE_GIVEN') employeeAdvanceGivenTotal += amt;
+    else if (adv.type === 'ADVANCE_RECOVERED') employeeAdvanceRecoveredTotal += amt;
+    else if (adv.type === 'DIRECT_REPAYMENT') directAdvanceRepaymentTotal += amt;
+  });
+  const employeeAdvancePendingBalance = Math.max(0, Math.round((employeeAdvanceGivenTotal - employeeAdvanceRecoveredTotal - directAdvanceRepaymentTotal) * 100) / 100);
+  const netSalaryTotal = Math.max(0, salaryTotal - totalWageCreditAll - directAdvanceRepaymentTotal);
+  const totalOperatingOutflow = totalPurchases + generalExpenseTotal + netSalaryTotal;
+  const effectiveTotalIncome = incomeOpeningBalance + totalIncome + totalCapital;
+  const effectiveTotalOutflow = expenseOpeningBalance + totalOperatingOutflow;
+
+  const operatingNetProfit = (totalIncome + totalCapital) - totalOperatingOutflow;
+  const retainedSurplus = operatingNetProfit - totalOwnerDrawings;
+  const closingBalance = effectiveTotalIncome - effectiveTotalOutflow - totalOwnerDrawings;
+  const trueNetPosition = closingBalance - supplierCreditTotal;
+
+  // 6. Ledger Cash vs Bank/UPI Split (tracks Cash inflows & outflows by payment mode)
+  const isCashMode = (mode) => /^cash$/i.test(String(mode || '').trim());
+  const getCashPaidIncomeAmt = (inc) => {
+    if (Array.isArray(inc.payments) && inc.payments.length > 0) {
+      const paymentSum = inc.payments.reduce((s, p) => s + (parseFloat(p.amount) || 0), 0);
+      if (paymentSum > 0) {
+        return inc.payments.reduce(
+          (s, p) => (isCashMode(p.paymentMethod) ? s + (parseFloat(p.amount) || 0) : s),
+          0
+        );
       }
-      return {
-        ...v,
-        creditBalance: balance,
-        totalPaidAmount: totalPaid,
-        creditPurchasesAmount: totalCreditPurchases
-      };
-    });
+    }
+    if (typeof inc.receiptAmount === 'number' && inc.receiptAmount > 0) {
+      return isCashMode(inc.paymentMethod) ? inc.receiptAmount : 0;
+    }
+    if ((inc.status || '').toLowerCase() === 'paid') {
+      return isCashMode(inc.paymentMethod) ? parseFloat(inc.totalAmount || inc.amount || 0) : 0;
+    }
+    return 0;
+  };
 
-    // 5. Operating Outflows & Profits (Credit value minused from total expenses)
-    const purchaseCreditTotal = purchaseExpenses
-      .filter(isUnsettledPurchaseCredit)
-      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-    const directCreditTotal = supplierCredits.reduce((sum, c) => sum + (Number(c.amount) || 0), 0);
-    const vendorOpeningCreditTotal = 0;
-    const totalVendorCredit = directCreditTotal + purchaseCreditTotal;
-    const totalPurchases = Math.max(0, purchaseTotal - totalVendorCredit);
-    const totalWageCreditAll = (jobs || []).reduce((sum, j) => sum + (j.wageCredits || []).reduce((s, c) => s + (Number(c.amount) || 0), 0), 0);
-    const netSalaryTotal = Math.max(0, salaryTotal - totalWageCreditAll);
-    const totalOperatingOutflow = totalPurchases + generalExpenseTotal + netSalaryTotal;
-    const effectiveTotalIncome = incomeOpeningBalance + totalIncome + totalCapital;
-    const effectiveTotalOutflow = expenseOpeningBalance + totalOperatingOutflow;
+  const cashPrimaryIncome = incomes.reduce((sum, i) => sum + getCashPaidIncomeAmt(i), 0);
+  const cashAdditionalIncome = (additionalIncomes || []).reduce(
+    (sum, ai) => (isCashMode(ai.paymentMode) ? sum + (Number(ai.amount) || 0) : sum),
+    0
+  );
+  const cashCapital = capitals.reduce(
+    (sum, cap) => (isCashMode(cap.paymentMethod) ? sum + (Number(cap.totalCapital || 0) || (Number(cap.amount || 0) + Number(cap.openingBalance || 0))) : sum),
+    0
+  );
+  const cashAdvanceRepayment = (employeeAdvances || []).reduce(
+    (sum, adv) => (adv.type === 'DIRECT_REPAYMENT' && isCashMode(adv.paymentMode) ? sum + (Number(adv.amount) || 0) : sum),
+    0
+  );
 
-    const operatingNetProfit = (totalIncome + totalCapital) - totalOperatingOutflow;
-    const retainedSurplus = operatingNetProfit - totalOwnerDrawings;
-    const closingBalance = effectiveTotalIncome - effectiveTotalOutflow - totalOwnerDrawings;
-    const trueNetPosition = closingBalance - supplierCreditTotal;
+  const cashOwnerDrawings = drawingExpenses.reduce(
+    (sum, e) => (isCashMode(e.paymentMode) ? sum + (Number(e.amount) || 0) : sum),
+    0
+  );
+  const cashPurchases = purchaseExpenses
+    .filter(e => !isUnsettledPurchaseCredit(e) && isCashMode(e.paymentMode))
+    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const cashGeneralExpenses = generalExpenses
+    .filter(e => isCashMode(e.paymentMode))
+    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+  const cashSalaries = salaryPaymentsTotal > 0
+    ? salaryPayments.reduce((sum, p) => {
+        if (!isCashMode(p.paymentMode)) return sum;
+        const netPaid = p.paidAmount !== undefined ? p.paidAmount : (p.customNetPay !== undefined ? p.customNetPay : p.basicSalary);
+        return sum + (Number(netPaid) || 0);
+      }, 0)
+    : salaryExpenses
+        .filter(e => isCashMode(e.paymentMode))
+        .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
+  const rawLedgerCash = Math.round(
+    ((cashPrimaryIncome + cashAdditionalIncome + cashCapital + cashAdvanceRepayment) -
+      (cashPurchases + cashGeneralExpenses + cashSalaries + cashOwnerDrawings)) * 100
+  ) / 100;
+  const rawLedgerBank = Math.round((retainedSurplus - rawLedgerCash) * 100) / 100;
+
+  return {
+    summary: {
+      incomeOpeningBalance,
+      expenseOpeningBalance,
+      baseExpenseOpeningBalance,
+      categoryOpeningBalance: categoryOpeningBalanceTotal,
+      totalAdditionalIncome,
+      primaryIncome,
+      totalBilledIncome,
+      totalIncome,
+      totalCapital,
+      purchaseTotal: totalPurchases,
+      grossPurchaseTotal: purchaseTotal,
+      purchaseCreditTotal,
+      cashPurchaseTotal: totalPurchases,
+      directCreditTotal,
+      vendorOpeningCreditTotal,
+      totalVendorCredit,
+      generalExpenseTotal,
+      ownerDrawingTotal,
+      grossSalaryTotal: salaryTotal,
+      wageCreditTotal: totalWageCreditAll,
+      directAdvanceRepaymentTotal,
+      employeeAdvanceGivenTotal,
+      employeeAdvanceRecoveredTotal,
+      employeeAdvancePendingBalance,
+      salaryTotal: netSalaryTotal,
+      totalOwnerDrawings,
+      supplierCreditTotal,
+      totalOperatingOutflow,
+      operatingNetProfit,
+      retainedSurplus,
+      rawLedgerCash,
+      rawLedgerBank,
+      closingBalance,
+      trueNetPosition,
+      counts: {
+        incomes: incomes.length,
+        additionalIncomes: (additionalIncomes || []).length,
+        expenses: expenses.length,
+        capitals: capitals.length,
+        salaries: salaryPayments.length,
+        vendors: vendors.length,
+        supplierCredits: supplierCredits.length
+      }
+    },
+    data: expenses,
+    incomes,
+    additionalIncomes: additionalIncomes || [],
+    capitals,
+    salaryPayments,
+    vendors: enrichedVendors,
+    supplierCredits
+  };
+};
+
+export const getTotalReport = async (req, res) => {
+  try {
+    const report = await computeTotalReportData();
     return res.status(200).json({
       success: true,
-      summary: {
-        incomeOpeningBalance,
-        expenseOpeningBalance,
-        baseExpenseOpeningBalance,
-        categoryOpeningBalance: categoryOpeningBalanceTotal,
-        totalAdditionalIncome,
-        primaryIncome,
-        totalBilledIncome,
-        totalIncome,
-        totalCapital,
-        purchaseTotal: totalPurchases,
-        grossPurchaseTotal: purchaseTotal,
-        purchaseCreditTotal,
-        cashPurchaseTotal: totalPurchases,
-        directCreditTotal,
-        vendorOpeningCreditTotal,
-        totalVendorCredit,
-        generalExpenseTotal,
-        ownerDrawingTotal,
-        grossSalaryTotal: salaryTotal,
-        wageCreditTotal: totalWageCreditAll,
-        salaryTotal: netSalaryTotal,
-        totalOwnerDrawings,
-        supplierCreditTotal,
-        totalOperatingOutflow,
-        operatingNetProfit,
-        retainedSurplus,
-        closingBalance,
-        trueNetPosition,
-        counts: {
-          incomes: incomes.length,
-          additionalIncomes: (additionalIncomes || []).length,
-          expenses: expenses.length,
-          capitals: capitals.length,
-          salaries: salaryPayments.length,
-          vendors: vendors.length,
-          supplierCredits: supplierCredits.length
-        }
-      },
-      data: expenses,
-      incomes,
-      additionalIncomes: additionalIncomes || [],
-      capitals,
-      salaryPayments,
-      vendors: enrichedVendors,
-      supplierCredits
+      ...report
     });
   } catch (error) {
     console.error('getTotalReport Error:', error);

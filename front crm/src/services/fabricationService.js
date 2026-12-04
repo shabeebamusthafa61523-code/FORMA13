@@ -108,6 +108,16 @@ export const deleteDailyWage = async (jobId, wageId) => {
   return response.data;
 };
 
+export const getPendingEmployeeAdvance = async ({ employeeId, employeeName, excludeDailyWageId } = {}) => {
+  const host = import.meta.env.VITE_API_URL || '/api';
+  const accountsBase = `${host.replace(/\/+$/, '')}/v1/accounts`;
+  const response = await axios.get(`${accountsBase}/employee-advances/pending`, {
+    ...getAuthHeaders(),
+    params: { employeeId, employeeName, excludeDailyWageId }
+  });
+  return response.data;
+};
+
 // 3B. Wage Credits (Advances & Deductions)
 export const addWageCredit = async (jobId, creditData) => {
   const response = await axios.post(`${getBaseUrl()}/jobs/${jobId}/wage-credits`, creditData, getAuthHeaders());
