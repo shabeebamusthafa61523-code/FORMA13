@@ -484,34 +484,53 @@ export const syncClientChangesToLeadsAndWorkspace = async (client) => {
 };
 
 /**
- * Auto-syncs ONLY confirmed client leads so they appear in Workspace and Clients Directory in MongoDB
+ * Auto-syncs ONLY unlinked confirmed client leads (`convertedToClient: null`)
+ * so they appear in Workspace and Clients Directory without penalizing normal reads.
+ * Uses an in-flight promise mutex so concurrent GET requests never duplicate work.
  */
+let activeConfirmedSyncPromise = null;
+
 export const syncAllConfirmedLeadsToClients = async () => {
-  try {
-    const confirmedLeads = await ClientLead.find({
-      status: { $regex: '^(confirm|confirmed|converted)$', $options: 'i' }
-    });
-
-    let syncedCount = 0;
-    for (const lead of (confirmedLeads || [])) {
-      const client = await syncLeadToClient(lead, lead.createdBy);
-      if (client) {
-        if (!lead.convertedToClient || String(lead.convertedToClient) !== String(client._id)) {
-          lead.convertedToClient = client._id;
-          lead.convertedAt = lead.convertedAt || new Date();
-          lead.status = 'Confirmed';
-          await lead.save();
-        }
-        await syncLeadQuotationToJob(lead, client, lead.createdBy);
-        syncedCount++;
-      }
-    }
-
-    return syncedCount;
-  } catch (err) {
-    console.warn('Auto-sync confirmed leads warning:', err.message);
-    return 0;
+  if (activeConfirmedSyncPromise) {
+    return activeConfirmedSyncPromise;
   }
+
+  activeConfirmedSyncPromise = (async () => {
+    try {
+      const pendingFilter = {
+        convertedToClient: null,
+        status: { $in: ['Confirmed', 'Confirm', 'Converted'] }
+      };
+
+      const hasUnlinked = await ClientLead.exists(pendingFilter);
+      if (!hasUnlinked) {
+        return 0;
+      }
+
+      const confirmedLeads = await ClientLead.find(pendingFilter);
+      let syncedCount = 0;
+
+      for (const lead of (confirmedLeads || [])) {
+        lead.status = 'Confirmed';
+        lead.convertedAt = lead.convertedAt || lead.updatedAt || lead.leadsReceivedDate || lead.createdAt || new Date();
+        const client = await syncLeadToClient(lead, lead.createdBy, { isNewConfirmation: false });
+        if (client) {
+          lead.convertedToClient = client._id;
+          await lead.save();
+          syncedCount++;
+        }
+      }
+
+      return syncedCount;
+    } catch (err) {
+      console.warn('Auto-sync confirmed leads warning:', err.message);
+      return 0;
+    } finally {
+      activeConfirmedSyncPromise = null;
+    }
+  })();
+
+  return activeConfirmedSyncPromise;
 };
 
 export const syncAllConfirmedLeads = syncAllConfirmedLeadsToClients;

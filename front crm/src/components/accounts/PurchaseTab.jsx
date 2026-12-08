@@ -274,12 +274,18 @@ const PurchaseTab = () => {
     return matchesSearch && matchesStatus;
   });
 
-  // Calculate Metrics (Credit is deducted from total purchase outflow)
+  // Calculate Metrics (Only remaining unpaid credit portion is excluded from total purchase outflow)
+  const getRemainingCreditDue = (p) => {
+    const isPending = isPendingCredit(p);
+    if (!isPending) return 0;
+    const total = Number(p.amount || p.totalAmount) || 0;
+    if (typeof p.creditSettledAmount === 'number') {
+      return Math.max(0, Math.round((total - p.creditSettledAmount) * 100) / 100);
+    }
+    return total;
+  };
   const totalGrossPurchase = purchases.reduce((sum, p) => sum + (Number(p.amount || p.totalAmount) || 0), 0);
-  const totalPendingPurchase = purchases.reduce((sum, p) => {
-    const isPending = p.status === 'PENDING' || p.status === 'Pending' || (p.paymentMode === 'Credit/Pay Later' && p.status !== 'APPROVED');
-    return sum + (isPending ? (Number(p.amount || p.totalAmount) || 0) : 0);
-  }, 0);
+  const totalPendingPurchase = purchases.reduce((sum, p) => sum + getRemainingCreditDue(p), 0);
   const totalPurchaseOutflow = Math.max(0, totalGrossPurchase - totalPendingPurchase);
   const totalPaidPurchase = totalPurchaseOutflow;
 
@@ -540,7 +546,14 @@ const PurchaseTab = () => {
                 <label className="block font-extrabold text-slate-500 mb-1">Payment Status</label>
                 <select
                   value={formData.paymentStatus}
-                  onChange={(e) => setFormData({ ...formData, paymentStatus: e.target.value })}
+                  onChange={(e) => {
+                    const nextStatus = e.target.value;
+                    setFormData(prev => ({
+                      ...prev,
+                      paymentStatus: nextStatus,
+                      paymentMethod: nextStatus === 'Pending' ? 'Credit/Pay Later' : (prev.paymentMethod === 'Credit/Pay Later' ? 'Bank Transfer' : prev.paymentMethod)
+                    }));
+                  }}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl outline-none font-semibold cursor-pointer"
                 >
                   <option value="Paid">Paid</option>
@@ -552,13 +565,21 @@ const PurchaseTab = () => {
                 <label className="block font-extrabold text-slate-500 mb-1">Payment Method</label>
                 <select
                   value={formData.paymentMethod}
-                  onChange={(e) => setFormData({ ...formData, paymentMethod: e.target.value })}
+                  onChange={(e) => {
+                    const nextMethod = e.target.value;
+                    setFormData(prev => ({
+                      ...prev,
+                      paymentMethod: nextMethod,
+                      paymentStatus: nextMethod === 'Credit/Pay Later' ? 'Pending' : prev.paymentStatus
+                    }));
+                  }}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl outline-none font-semibold cursor-pointer"
                 >
                   <option value="Bank Transfer">Bank Transfer</option>
-                  <option value="UPI / QR Code">UPI / QR Code</option>
+                  <option value="UPI">UPI / QR Code</option>
                   <option value="Cash">Cash</option>
                   <option value="Cheque">Cheque</option>
+                  <option value="Credit/Pay Later">Credit/Pay Later</option>
                 </select>
               </div>
             </div>

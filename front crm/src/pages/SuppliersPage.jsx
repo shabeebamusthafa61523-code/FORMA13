@@ -34,7 +34,8 @@ import {
   Check,
   DollarSign,
   BookOpen,
-  Clock
+  Clock,
+  RotateCcw
 } from 'lucide-react';
 import { 
   getVendors, 
@@ -43,10 +44,12 @@ import {
   deleteVendor,
   getVendorPurchases,
   recordSupplierPayment,
+  recordSupplierCredit,
   getSupplierLedger,
   deleteSupplierPayment,
   deleteSupplierCredit,
-  settleSupplierCredit
+  settleSupplierCredit,
+  revertSupplierCredit
 } from '../services/accountsService';
 import { useToast } from '../components/ToastProvider';
 import ConfirmModal from '../components/ConfirmModal';
@@ -96,6 +99,18 @@ const SuppliersPage = () => {
     notes: ''
   });
 
+  // ── Add Direct Credit Bill Modal State ──
+  const [isAddCreditModalOpen, setIsAddCreditModalOpen] = useState(false);
+  const [addCreditSubmitting, setAddCreditSubmitting] = useState(false);
+  const [addCreditForm, setAddCreditForm] = useState({
+    amount: '',
+    date: new Date().toISOString().split('T')[0],
+    billNumber: '',
+    category: 'Raw Material',
+    itemDescription: '',
+    notes: ''
+  });
+
   // ── Supplier Drawer State (Purchases & Ledger) ──
   const [isDrawerOpen, setIsDrawerOpen] = useState(false);
   const [drawerActiveTab, setDrawerActiveTab] = useState('purchases'); // 'purchases' | 'ledger'
@@ -129,6 +144,15 @@ const SuppliersPage = () => {
   const [ledgerSummary, setLedgerSummary] = useState(null);
   const [ledgerSearch, setLedgerSearch] = useState('');
   const [ledgerTypeFilter, setLedgerTypeFilter] = useState('ALL'); // 'ALL', 'PURCHASE', 'PAYMENT', 'OPENING_BALANCE'
+  const [rowActionLoadingId, setRowActionLoadingId] = useState(null);
+  const [drawerConfirm, setDrawerConfirm] = useState({
+    isOpen: false,
+    title: '',
+    message: '',
+    confirmText: 'Confirm',
+    type: 'danger',
+    onConfirmAction: null
+  });
 
   // 1. Fetch All Suppliers
   const fetchSuppliersList = useCallback(async (isSilent = false) => {
@@ -140,6 +164,12 @@ const SuppliersPage = () => {
       const list = res?.data || res || [];
       if (Array.isArray(list)) {
         setSuppliers(list);
+        setActiveSupplier(prev => {
+          if (!prev) return prev;
+          const id = prev._id || prev.id;
+          const fresh = list.find(s => String(s._id || s.id) === String(id));
+          return fresh ? { ...prev, ...fresh } : prev;
+        });
       } else {
         setSuppliers([]);
       }
@@ -180,9 +210,18 @@ const SuppliersPage = () => {
       }
 
       if (ledgerRes.status === 'fulfilled' && ledgerRes.value?.success) {
-        setLedgerEntries(ledgerRes.value.data?.ledger || []);
-        setLedgerSummary(ledgerRes.value.data?.summary || null);
-        setCreditPurchasesData(ledgerRes.value.data?.creditPurchases || []);
+        const ledgerData = ledgerRes.value.data;
+        setLedgerEntries(ledgerData?.ledger || []);
+        setLedgerSummary(ledgerData?.summary || null);
+        setCreditPurchasesData(ledgerData?.creditPurchases || []);
+        if (ledgerData?.summary || ledgerData?.vendor) {
+          setActiveSupplier(prev => prev ? {
+            ...prev,
+            ...(ledgerData.vendor || {}),
+            creditBalance: ledgerData.summary?.currentCreditBalance ?? prev.creditBalance,
+            creditStatus: ledgerData.summary?.status ?? prev.creditStatus
+          } : prev);
+        }
       } else {
         setLedgerEntries([]);
         setLedgerSummary(null);
@@ -223,7 +262,7 @@ const SuppliersPage = () => {
 
   const handleSaveSettleCredit = async (e) => {
     e.preventDefault();
-    if (!activeSupplier || !selectedCreditToSettle) return;
+    if (settleSubmitting || !activeSupplier || !selectedCreditToSettle) return;
     setSettleSubmitting(true);
     try {
       const supId = activeSupplier._id || activeSupplier.id;
@@ -232,6 +271,7 @@ const SuppliersPage = () => {
         jobId: selectedCreditToSettle.jobId || selectedCreditToSettle.jobMongoId,
         itemId: selectedCreditToSettle.itemId || selectedCreditToSettle._id,
         creditId: selectedCreditToSettle.creditId,
+        expenseId: selectedCreditToSettle.expenseId,
         amount: Number(settleForm.amount),
         paymentMode: settleForm.paymentMode,
         referenceNo: settleForm.referenceNo,
@@ -295,7 +335,7 @@ const SuppliersPage = () => {
 
   const handleSubmitPayment = async (e) => {
     e.preventDefault();
-    if (!supplierForPayment) return;
+    if (paymentSubmitting || !supplierForPayment) return;
     const amt = parseFloat(paymentForm.amount);
     if (isNaN(amt) || amt <= 0) {
       showToast('Please enter a valid amount greater than ₹0.', 'warning');
@@ -331,41 +371,167 @@ const SuppliersPage = () => {
     }
   };
 
-  // Delete Payment Record from Ledger
-  const handleDeletePayment = async (paymentId) => {
-    if (!activeSupplier || !paymentId) return;
+  // Delete Payment Record from Ledger (confirmed + locked against double-click)
+  const handleDeletePayment = (paymentEntry) => {
+    const paymentId = typeof paymentEntry === 'object' ? paymentEntry._id : paymentEntry;
+    if (!activeSupplier || !paymentId || rowActionLoadingId) return;
     const supId = activeSupplier._id || activeSupplier.id;
-    try {
-      const res = await deleteSupplierPayment(supId, paymentId);
-      if (res && res.success !== false) {
-        showToast('Payment record removed.', 'success');
-        fetchSuppliersList(true);
-        loadDrawerContent(activeSupplier, 'ledger');
-      } else {
-        showToast(res?.message || 'Failed to remove payment.', 'error');
+    const amtText = typeof paymentEntry === 'object' && paymentEntry.debit ? ` of ₹${Number(paymentEntry.debit).toLocaleString('en-IN')}` : '';
+
+    setDrawerConfirm({
+      isOpen: true,
+      title: 'Delete Payment Record',
+      message: `Remove this payment${amtText} from "${activeSupplier.name}"? Any credit bills settled by this payment will reopen as pending credit.`,
+      confirmText: 'Delete Payment',
+      type: 'danger',
+      onConfirmAction: async () => {
+        setRowActionLoadingId(String(paymentId));
+        try {
+          const res = await deleteSupplierPayment(supId, paymentId);
+          if (res && res.success !== false) {
+            showToast('Payment record removed and credit balance restored.', 'success');
+            await Promise.all([
+              fetchSuppliersList(true),
+              loadDrawerContent(activeSupplier, drawerActiveTab)
+            ]);
+          } else {
+            showToast(res?.message || 'Failed to remove payment.', 'error');
+          }
+        } catch (err) {
+          console.error('Delete payment error:', err);
+          showToast(err.response?.data?.message || 'Error removing payment.', 'error');
+        } finally {
+          setRowActionLoadingId(null);
+        }
       }
-    } catch (err) {
-      console.error('Delete payment error:', err);
-      showToast('Error removing payment.', 'error');
-    }
+    });
   };
 
-  // Delete Manual Credit Record from Ledger
-  const handleDeleteCredit = async (creditId) => {
-    if (!activeSupplier || !creditId) return;
+  // Revert a Settled Credit Bill back into Pending Credit/Pay Later (confirmed + locked)
+  const handleRevertCredit = (item) => {
+    if (!activeSupplier || !item || rowActionLoadingId) return;
     const supId = activeSupplier._id || activeSupplier.id;
+    const itemKey = String(item.itemId || item.creditId || item.expenseId || item._id);
+    const isOpening = item.source === 'Opening Balance';
+    const isDirect = item.source === 'Direct Credit' || item.isDirectCredit;
+    const isAccountsPurchase = item.source === 'Accounts Purchase';
+    const payload = isOpening
+      ? { source: 'Opening Balance', creditId: item.creditId || item._id }
+      : isDirect
+      ? { source: 'Direct Credit', creditId: item.creditId || item._id }
+      : isAccountsPurchase
+      ? { source: 'Accounts Purchase', expenseId: item.expenseId || item._id }
+      : { source: 'Fabrication', jobId: item.jobId, itemId: item.itemId || item._id };
+
+    setDrawerConfirm({
+      isOpen: true,
+      title: 'Revert Settlement to Credit',
+      message: `Reverse all recorded settlement payments for "${item.itemDescription || item.title || item.source}" (₹${Number(item.amount || item.credit || 0).toLocaleString('en-IN')}) and mark it back as Pending Credit?`,
+      confirmText: 'Revert to Credit',
+      type: 'danger',
+      onConfirmAction: async () => {
+        setRowActionLoadingId(itemKey);
+        try {
+          const res = await revertSupplierCredit(supId, payload);
+          if (res && res.success !== false) {
+            showToast(res.message || 'Bill reverted back to pending Credit/Pay Later.', 'success');
+            await Promise.all([
+              fetchSuppliersList(true),
+              loadDrawerContent(activeSupplier, drawerActiveTab)
+            ]);
+          } else {
+            showToast(res?.message || 'Failed to revert settled credit.', 'error');
+          }
+        } catch (err) {
+          console.error('Revert credit error:', err);
+          showToast(err.response?.data?.message || 'Error reverting settled credit.', 'error');
+        } finally {
+          setRowActionLoadingId(null);
+        }
+      }
+    });
+  };
+
+  // Delete Manual Credit Record from Ledger (confirmed + locked)
+  const handleDeleteCredit = (creditEntry) => {
+    const creditId = typeof creditEntry === 'object' ? creditEntry._id : creditEntry;
+    if (!activeSupplier || !creditId || rowActionLoadingId) return;
+    const supId = activeSupplier._id || activeSupplier.id;
+    const amtText = typeof creditEntry === 'object' && creditEntry.credit ? ` (₹${Number(creditEntry.credit).toLocaleString('en-IN')})` : '';
+
+    setDrawerConfirm({
+      isOpen: true,
+      title: 'Delete Credit Bill',
+      message: `Delete this manual credit record${amtText} from "${activeSupplier.name}"? Any payments linked directly to it will also be removed.`,
+      confirmText: 'Delete Credit',
+      type: 'danger',
+      onConfirmAction: async () => {
+        setRowActionLoadingId(String(creditId));
+        try {
+          const res = await deleteSupplierCredit(supId, creditId);
+          if (res && res.success !== false) {
+            showToast('Credit record removed.', 'success');
+            await Promise.all([
+              fetchSuppliersList(true),
+              loadDrawerContent(activeSupplier, 'ledger')
+            ]);
+          } else {
+            showToast(res?.message || 'Failed to remove credit record.', 'error');
+          }
+        } catch (err) {
+          console.error('Delete credit error:', err);
+          showToast(err.response?.data?.message || 'Error removing credit record.', 'error');
+        } finally {
+          setRowActionLoadingId(null);
+        }
+      }
+    });
+  };
+
+  const handleOpenAddCreditModal = () => {
+    setAddCreditForm({
+      amount: '',
+      date: new Date().toISOString().split('T')[0],
+      billNumber: '',
+      category: 'Raw Material',
+      itemDescription: '',
+      notes: ''
+    });
+    setIsAddCreditModalOpen(true);
+  };
+
+  const handleSubmitAddCredit = async (e) => {
+    e.preventDefault();
+    if (addCreditSubmitting || !activeSupplier) return;
+    const amt = Number(addCreditForm.amount);
+    if (!amt || amt <= 0) {
+      showToast('Please enter a valid credit amount greater than ₹0.', 'warning');
+      return;
+    }
+    setAddCreditSubmitting(true);
     try {
-      const res = await deleteSupplierCredit(supId, creditId);
+      const supId = activeSupplier._id || activeSupplier.id;
+      const res = await recordSupplierCredit(supId, {
+        amount: amt,
+        date: addCreditForm.date,
+        billNumber: addCreditForm.billNumber,
+        category: addCreditForm.category,
+        itemDescription: addCreditForm.itemDescription,
+        notes: addCreditForm.notes
+      });
       if (res && res.success !== false) {
-        showToast('Credit record removed.', 'success');
+        showToast(`Credit bill of ₹${amt.toLocaleString('en-IN')} added for ${activeSupplier.name}.`, 'success');
+        setIsAddCreditModalOpen(false);
         fetchSuppliersList(true);
-        loadDrawerContent(activeSupplier, 'ledger');
+        loadDrawerContent(activeSupplier, 'credits');
       } else {
-        showToast(res?.message || 'Failed to remove credit record.', 'error');
+        showToast(res?.message || 'Failed to add credit bill.', 'error');
       }
     } catch (err) {
-      console.error('Delete credit error:', err);
-      showToast('Error removing credit record.', 'error');
+      console.error('Add credit error:', err);
+      showToast(err.response?.data?.message || 'Error adding credit bill.', 'error');
+    } finally {
+      setAddCreditSubmitting(false);
     }
   };
 
@@ -442,7 +608,7 @@ const SuppliersPage = () => {
       }
     } catch (err) {
       console.error('Delete supplier error:', err);
-      showToast('Error deleting supplier.', 'error');
+      showToast(err.response?.data?.message || 'Error deleting supplier.', 'error');
     } finally {
       setDeleting(false);
       setIsDeleteModalOpen(false);
@@ -1311,6 +1477,33 @@ const SuppliersPage = () => {
               )}
             </div>
 
+            {(() => {
+              const due = Number(supplierForPayment.creditBalance || 0);
+              const entering = Number(paymentForm.amount || 0);
+              if (due <= 0) {
+                return (
+                  <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                    <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      <strong>No pending credit due</strong> for {supplierForPayment.name}. Recording a payment will log an unallocated advance entry in the supplier ledger.
+                    </span>
+                  </div>
+                );
+              }
+              if (entering > due) {
+                const excess = Math.round((entering - due) * 100) / 100;
+                return (
+                  <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
+                    <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
+                    <span>
+                      Amount exceeds pending due by <strong>₹{excess.toLocaleString('en-IN')}</strong>. ₹{due.toLocaleString('en-IN')} will settle pending credits and ₹{excess.toLocaleString('en-IN')} will remain as unallocated advance.
+                    </span>
+                  </div>
+                );
+              }
+              return null;
+            })()}
+
             {/* Payment Form */}
             <form onSubmit={handleSubmitPayment} className="space-y-3">
               <div className="grid grid-cols-2 gap-2.5">
@@ -1440,9 +1633,9 @@ const SuppliersPage = () => {
                     <h2 className="text-base font-bold text-slate-900 dark:text-white leading-tight truncate">
                       {activeSupplier.name}
                     </h2>
-                    {Number(activeSupplier.creditBalance || 0) > 0 ? (
+                    {Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0) > 0 ? (
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-300">
-                        ₹{Number(activeSupplier.creditBalance || 0).toLocaleString('en-IN')} Due
+                        ₹{Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0).toLocaleString('en-IN')} Due
                       </span>
                     ) : (
                       <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300">
@@ -1459,6 +1652,15 @@ const SuppliersPage = () => {
 
               {/* Drawer Top Right Actions */}
               <div className="flex items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={handleOpenAddCreditModal}
+                  className="px-2.5 py-1 text-xs font-bold rounded-lg bg-amber-500 hover:bg-amber-600 text-white shadow-xs cursor-pointer flex items-center gap-1.5"
+                >
+                  <Plus size={12} />
+                  <span>Add Credit Bill</span>
+                </button>
+
                 <button
                   type="button"
                   onClick={() => handleOpenPaymentModal(activeSupplier)}
@@ -1778,7 +1980,7 @@ const SuppliersPage = () => {
                         Balance Due
                       </span>
                       <div className="text-base font-bold text-rose-600 dark:text-rose-400 mt-0.5">
-                        ₹{Number(activeSupplier.creditBalance || 0).toLocaleString('en-IN')}
+                        ₹{Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0).toLocaleString('en-IN')}
                       </div>
                     </div>
                   </div>
@@ -1868,6 +2070,10 @@ const SuppliersPage = () => {
                                         </span>
                                       )}
                                     </div>
+                                  ) : item.source === 'Opening Balance' ? (
+                                    <span className="text-indigo-600 dark:text-indigo-400 font-bold">Opening Balance</span>
+                                  ) : item.source === 'Accounts Purchase' ? (
+                                    <span className="text-purple-600 dark:text-purple-400 font-bold">Accounts Purchase</span>
                                   ) : (
                                     <span className="text-slate-400 italic">Direct Credit</span>
                                   )}
@@ -1937,7 +2143,7 @@ const SuppliersPage = () => {
                                 </td>
                                 <td className="py-2 px-3 text-center whitespace-nowrap">
                                   {item.isSettled ? (
-                                    <div className="text-left text-[10.5px]">
+                                    <div className="flex flex-col items-end gap-1 text-[10.5px]">
                                       <span className="font-bold text-slate-700 dark:text-slate-300 block">
                                         Paid via {item.settlementInfo?.settledPaymentMode || 'Bank'}
                                       </span>
@@ -1946,6 +2152,22 @@ const SuppliersPage = () => {
                                           Ref: {item.settlementInfo.referenceNo}
                                         </span>
                                       )}
+                                      {(() => {
+                                        const itemKey = String(item.itemId || item.creditId || item.expenseId || item._id);
+                                        const isBusy = rowActionLoadingId === itemKey;
+                                        return (
+                                          <button
+                                            type="button"
+                                            disabled={Boolean(rowActionLoadingId)}
+                                            onClick={() => handleRevertCredit(item)}
+                                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 dark:bg-rose-950/40 dark:text-rose-300 border border-rose-200 dark:border-rose-800 transition cursor-pointer mt-0.5 disabled:opacity-50 disabled:cursor-not-allowed"
+                                            title="Reverse settlement and convert back to Credit/Pay Later"
+                                          >
+                                            {isBusy ? <Loader2 size={10} className="animate-spin" /> : <RotateCcw size={10} />}
+                                            <span>{isBusy ? 'Reverting...' : 'Revert to Credit'}</span>
+                                          </button>
+                                        );
+                                      })()}
                                     </div>
                                   ) : (
                                     <button
@@ -1983,11 +2205,16 @@ const SuppliersPage = () => {
 
                     <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                        Total Purchases Billed
+                        Credit Bills Billed
                       </span>
                       <div className="text-base font-bold text-slate-900 dark:text-white mt-0.5">
-                        ₹{(ledgerSummary?.totalPurchasesBilled || 0).toLocaleString('en-IN')}
+                        ₹{(ledgerSummary?.creditPurchasesOnly ?? ledgerSummary?.totalPurchasesBilled ?? 0).toLocaleString('en-IN')}
                       </div>
+                      {(ledgerSummary?.totalPurchasesBilled || 0) > (ledgerSummary?.creditBilledTotal || 0) && (
+                        <span className="text-[10px] text-slate-400 block mt-0.5">
+                          All Purchases: ₹{(ledgerSummary?.totalPurchasesBilled || 0).toLocaleString('en-IN')}
+                        </span>
+                      )}
                     </div>
 
                     <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
@@ -1997,6 +2224,11 @@ const SuppliersPage = () => {
                       <div className="text-base font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
                         ₹{(ledgerSummary?.totalPaid || 0).toLocaleString('en-IN')}
                       </div>
+                      {(ledgerSummary?.unallocatedPaymentsTotal || 0) > 0 && (
+                        <span className="text-[10px] text-emerald-600/80 dark:text-emerald-400/80 block mt-0.5">
+                          Unallocated: ₹{Number(ledgerSummary.unallocatedPaymentsTotal).toLocaleString('en-IN')}
+                        </span>
+                      )}
                     </div>
 
                     <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
@@ -2004,7 +2236,7 @@ const SuppliersPage = () => {
                         Current Balance Due
                       </span>
                       <div className="text-base font-bold text-rose-600 dark:text-rose-400 mt-0.5">
-                        ₹{Number(activeSupplier.creditBalance || 0).toLocaleString('en-IN')}
+                        ₹{Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0).toLocaleString('en-IN')}
                       </div>
                     </div>
                   </div>
@@ -2124,20 +2356,22 @@ const SuppliersPage = () => {
                                     {isPayment && e._id ? (
                                       <button
                                         type="button"
-                                        onClick={() => handleDeletePayment(e._id)}
-                                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer"
+                                        disabled={Boolean(rowActionLoadingId)}
+                                        onClick={() => handleDeletePayment(e)}
+                                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                         title="Delete payment"
                                       >
-                                        <Trash2 size={12} />
+                                        {rowActionLoadingId === String(e._id) ? <Loader2 size={12} className="animate-spin text-rose-500" /> : <Trash2 size={12} />}
                                       </button>
                                     ) : e.isManualCredit && e._id ? (
                                       <button
                                         type="button"
-                                        onClick={() => handleDeleteCredit(e._id)}
-                                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer"
+                                        disabled={Boolean(rowActionLoadingId)}
+                                        onClick={() => handleDeleteCredit(e)}
+                                        className="p-1 rounded text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 transition cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                         title="Delete credit record"
                                       >
-                                        <Trash2 size={12} />
+                                        {rowActionLoadingId === String(e._id) ? <Loader2 size={12} className="animate-spin text-rose-500" /> : <Trash2 size={12} />}
                                       </button>
                                     ) : (
                                       <span className="text-slate-300 dark:text-slate-600">—</span>
@@ -2206,10 +2440,16 @@ const SuppliersPage = () => {
             <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/30 border border-amber-200/80 dark:border-amber-800/60 space-y-1">
               <div className="flex items-center justify-between">
                 <span className="text-[10px] font-bold uppercase text-amber-800 dark:text-amber-300">
-                  {selectedCreditToSettle.source === 'Fabrication' ? `Job: ${selectedCreditToSettle.jobId || 'Workspace'}` : 'Direct Credit'}
+                  {selectedCreditToSettle.source === 'Fabrication'
+                    ? `Job: ${selectedCreditToSettle.jobId || 'Workspace'}`
+                    : selectedCreditToSettle.source === 'Opening Balance'
+                    ? 'Opening Balance'
+                    : selectedCreditToSettle.source === 'Accounts Purchase'
+                    ? 'Accounts Purchase'
+                    : 'Direct Credit'}
                 </span>
                 <span className="text-base font-black text-rose-600 dark:text-rose-400">
-                  ₹{Number(selectedCreditToSettle.credit || selectedCreditToSettle.amount || 0).toLocaleString('en-IN')}
+                  ₹{Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0).toLocaleString('en-IN')}
                 </span>
               </div>
               <div className="text-xs font-semibold text-slate-800 dark:text-slate-200 truncate">
@@ -2228,13 +2468,13 @@ const SuppliersPage = () => {
                   <label className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
                     Settlement Amount (₹) <span className="text-rose-500">*</span>
                   </label>
-                  {Number(settleForm.amount) !== Number(selectedCreditToSettle.credit || selectedCreditToSettle.amount || 0) && (
+                  {Number(settleForm.amount) !== Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0) && (
                     <button
                       type="button"
-                      onClick={() => setSettleForm({ ...settleForm, amount: String(selectedCreditToSettle.credit || selectedCreditToSettle.amount || '') })}
+                      onClick={() => setSettleForm({ ...settleForm, amount: String(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? '') })}
                       className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
                     >
-                      Pay Full (₹{Number(selectedCreditToSettle.credit || selectedCreditToSettle.amount || 0).toLocaleString('en-IN')})
+                      Pay Full (₹{Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0).toLocaleString('en-IN')})
                     </button>
                   )}
                 </div>
@@ -2251,7 +2491,7 @@ const SuppliersPage = () => {
 
               {/* Dynamic Balance Display */}
               {(() => {
-                const billAmt = Number(selectedCreditToSettle.credit || selectedCreditToSettle.amount || 0);
+                const billAmt = Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0);
                 const settleAmt = Number(settleForm.amount || 0);
                 const balAmt = Math.max(0, Math.round((billAmt - settleAmt) * 100) / 100);
                 if (settleAmt > 0 && settleAmt < billAmt) {
@@ -2358,7 +2598,7 @@ const SuppliersPage = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={settleSubmitting || Number(settleForm.amount || 0) <= 0 || Number(settleForm.amount || 0) > Number(selectedCreditToSettle.credit || selectedCreditToSettle.amount || 0)}
+                  disabled={settleSubmitting || Number(settleForm.amount || 0) <= 0 || Number(settleForm.amount || 0) > Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0)}
                   className="px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-white font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
                 >
                   {settleSubmitting ? (
@@ -2370,10 +2610,155 @@ const SuppliersPage = () => {
                     <>
                       <CheckCircle2 size={13} />
                       <span>
-                        {Number(settleForm.amount || 0) > 0 && Number(settleForm.amount || 0) < Number(selectedCreditToSettle.credit || selectedCreditToSettle.amount || 0)
-                          ? `Settle ₹${Number(settleForm.amount).toLocaleString('en-IN')} (Keep ₹${Math.max(0, Math.round((Number(selectedCreditToSettle.credit || selectedCreditToSettle.amount) - Number(settleForm.amount)) * 100) / 100).toLocaleString('en-IN')} Due)`
+                        {Number(settleForm.amount || 0) > 0 && Number(settleForm.amount || 0) < Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0)
+                          ? `Settle ₹${Number(settleForm.amount).toLocaleString('en-IN')} (Keep ₹${Math.max(0, Math.round((Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0) - Number(settleForm.amount)) * 100) / 100).toLocaleString('en-IN')} Due)`
                           : 'Confirm Settlement'}
                       </span>
+                    </>
+                  )}
+                </button>
+              </div>
+            </form>
+          </motion.div>
+        </div>
+      )}
+
+      {/* ── 10. Add Direct Credit Bill Modal ── */}
+      {isAddCreditModalOpen && activeSupplier && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center p-3 bg-slate-900/60 backdrop-blur-xs">
+          <div className="fixed inset-0" onClick={() => setIsAddCreditModalOpen(false)} />
+          <motion.div
+            initial={{ opacity: 0, scale: 0.95 }}
+            animate={{ opacity: 1, scale: 1 }}
+            exit={{ opacity: 0, scale: 0.95 }}
+            className="relative z-10 w-full max-w-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl p-5 space-y-4 text-xs text-slate-800 dark:text-slate-100"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-xl bg-amber-500 text-white flex items-center justify-center font-bold shadow-xs">
+                  <Plus size={16} />
+                </div>
+                <div>
+                  <h3 className="text-sm font-bold text-slate-900 dark:text-white">
+                    Add Direct Credit Bill
+                  </h3>
+                  <p className="text-[11px] text-slate-500">{activeSupplier.name}</p>
+                </div>
+              </div>
+              <button
+                onClick={() => setIsAddCreditModalOpen(false)}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-600 hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+              >
+                <X size={16} />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitAddCredit} className="space-y-3">
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Credit Amount (₹) <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="number"
+                    required
+                    min="1"
+                    step="any"
+                    placeholder="e.g. 12500"
+                    value={addCreditForm.amount}
+                    onChange={(e) => setAddCreditForm({ ...addCreditForm, amount: e.target.value })}
+                    className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:outline-hidden focus:ring-2 focus:ring-amber-500"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Bill Date <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="date"
+                    required
+                    value={addCreditForm.date}
+                    onChange={(e) => setAddCreditForm({ ...addCreditForm, date: e.target.value })}
+                    className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-medium text-slate-900 dark:text-white focus:outline-hidden"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Bill / Invoice # (Optional)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="e.g. INV-2041"
+                    value={addCreditForm.billNumber}
+                    onChange={(e) => setAddCreditForm({ ...addCreditForm, billNumber: e.target.value })}
+                    className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-hidden"
+                  />
+                </div>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                    Category
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="Raw Material"
+                    value={addCreditForm.category}
+                    onChange={(e) => setAddCreditForm({ ...addCreditForm, category: e.target.value })}
+                    className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-hidden"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  Item Description
+                </label>
+                <input
+                  type="text"
+                  placeholder="e.g. Aluminium channels & hardware"
+                  value={addCreditForm.itemDescription}
+                  onChange={(e) => setAddCreditForm({ ...addCreditForm, itemDescription: e.target.value })}
+                  className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-hidden"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
+                  Notes (Optional)
+                </label>
+                <input
+                  type="text"
+                  placeholder="Optional remarks"
+                  value={addCreditForm.notes}
+                  onChange={(e) => setAddCreditForm({ ...addCreditForm, notes: e.target.value })}
+                  className="w-full px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs text-slate-900 dark:text-white focus:outline-hidden"
+                />
+              </div>
+
+              <div className="flex items-center justify-end gap-2 pt-2 border-t border-slate-200 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setIsAddCreditModalOpen(false)}
+                  className="px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  disabled={addCreditSubmitting || Number(addCreditForm.amount || 0) <= 0}
+                  className="px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-white font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                >
+                  {addCreditSubmitting ? (
+                    <>
+                      <Loader2 size={13} className="animate-spin" />
+                      <span>Saving...</span>
+                    </>
+                  ) : (
+                    <>
+                      <Plus size={13} />
+                      <span>Save Credit Bill</span>
                     </>
                   )}
                 </button>
@@ -2391,6 +2776,23 @@ const SuppliersPage = () => {
         title="Delete Supplier"
         message={`Are you sure you want to remove supplier "${supplierToDelete?.name}"?`}
         confirmText={deleting ? "Deleting..." : "Delete"}
+      />
+
+      {/* ── 11. Confirm Drawer Payment / Credit Action Modal ── */}
+      <ConfirmModal
+        isOpen={drawerConfirm.isOpen}
+        onClose={() => setDrawerConfirm(prev => ({ ...prev, isOpen: false }))}
+        onConfirm={async () => {
+          const action = drawerConfirm.onConfirmAction;
+          setDrawerConfirm(prev => ({ ...prev, isOpen: false }));
+          if (typeof action === 'function') {
+            await action();
+          }
+        }}
+        title={drawerConfirm.title}
+        message={drawerConfirm.message}
+        confirmText={drawerConfirm.confirmText}
+        type={drawerConfirm.type}
       />
     </div>
   );

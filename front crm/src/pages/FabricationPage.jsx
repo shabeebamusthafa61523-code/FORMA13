@@ -64,15 +64,27 @@ const FabricationPage = () => {
     totalReceived: 0,
     totalDirectCost: 0,
     totalBalanceDue: 0,
-    totalNetProfit: 0
+    totalNetProfit: 0,
+    purchasesCount: 0,
+    totalPurchasesSum: 0,
+    wagesCount: 0,
+    totalWagesSum: 0,
+    siteExpensesCount: 0,
+    totalSiteExpSum: 0,
+    paymentsCount: 0,
+    totalPaymentsSum: 0
   });
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
 
-  // Full datasets for sub-tabs
+  // Full datasets for sub-tabs (lazy-loaded after Page 1, invalidated on changes)
   const [allJobsData, setAllJobsData] = useState([]);
+  const [allJobsLoaded, setAllJobsLoaded] = useState(false);
+  const [subTabsStale, setSubTabsStale] = useState(false);
   const [loadingAll, setLoadingAll] = useState(false);
+  const [clientsLoaded, setClientsLoaded] = useState(false);
 
   // Sub-Tab Filters & Searches
   const [purchasesSearch, setPurchasesSearch] = useState('');
@@ -114,15 +126,25 @@ const FabricationPage = () => {
   const [jobToDelete, setJobToDelete] = useState(null);
   const [deleting, setDeleting] = useState(false);
 
-  // 1. Fetch Paginated Jobs
+  // Debounce search input (300ms) and reset to Page 1 on filter changes
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(search);
+      setCurrentPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  // 1. Fetch Paginated Jobs (Page 1 first, lightweight summaryOnly payload)
   const fetchJobs = useCallback(async () => {
     setLoading(true);
     try {
       const res = await getFabricationJobs({
-        search,
+        search: debouncedSearch,
         status: statusFilter,
         page: currentPage,
-        limit: itemsPerPage
+        limit: itemsPerPage,
+        summaryOnly: true
       });
       if (res && res.success) {
         const rawJobs = res.data.jobs || [];
@@ -143,15 +165,21 @@ const FabricationPage = () => {
     } finally {
       setLoading(false);
     }
-  }, [search, statusFilter, currentPage, itemsPerPage, showToast]);
+  }, [debouncedSearch, statusFilter, currentPage, itemsPerPage, showToast]);
 
-  // 2. Fetch All Jobs for Sub-Tabs (Purchases, Wages, Site Expenses, Payments)
+  // 2. Lazy-load Sub-Tabs Data (Purchases, Wages, Site Expenses, Payments) only when needed
   const fetchAllJobsData = useCallback(async () => {
     setLoadingAll(true);
     try {
-      const res = await getFabricationJobs({ limit: 1000 });
+      const res = await getFabricationJobs({
+        limit: 1000,
+        subLedgersOnly: true,
+        skipMetrics: true
+      });
       if (res && res.success && Array.isArray(res.data.jobs)) {
         setAllJobsData(res.data.jobs);
+        setAllJobsLoaded(true);
+        setSubTabsStale(false);
       }
     } catch (err) {
       console.warn('Error fetching all jobs data for tabs:', err);
@@ -165,23 +193,38 @@ const FabricationPage = () => {
   }, [fetchJobs]);
 
   useEffect(() => {
-    fetchAllJobsData();
-  }, [fetchAllJobsData]);
+    if (activeMainTab !== 'jobs' && (!allJobsLoaded || subTabsStale)) {
+      fetchAllJobsData();
+    }
+  }, [activeMainTab, allJobsLoaded, subTabsStale, fetchAllJobsData]);
 
-  // Fetch Clients for dropdown
+  // Mark cached sub-tabs stale if returning to tab after editing a job elsewhere
   useEffect(() => {
+    const handleFocus = () => {
+      if (allJobsLoaded) {
+        setSubTabsStale(true);
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    return () => window.removeEventListener('focus', handleFocus);
+  }, [allJobsLoaded]);
+
+  // Fetch Clients for dropdown only when Create New Job modal opens
+  useEffect(() => {
+    if (!isCreateOpen || clientsLoaded) return;
     const loadClients = async () => {
       try {
         const res = await getClients({ limit: 500 });
         if (res && res.success) {
           setClientsList(res.data.clients || []);
+          setClientsLoaded(true);
         }
       } catch (err) {
         console.warn('Failed to load clients list:', err);
       }
     };
     loadClients();
-  }, []);
+  }, [isCreateOpen, clientsLoaded]);
 
   // Sync client selection in new job modal
   const handleClientSelect = (clientId) => {
@@ -251,7 +294,7 @@ const FabricationPage = () => {
           notes: ''
         });
         fetchJobs();
-        fetchAllJobsData();
+        setSubTabsStale(true);
         if (res.data?._id) {
           navigate(`/fabrication/${res.data._id}`);
         }
@@ -280,8 +323,9 @@ const FabricationPage = () => {
       if (res && res.success) {
         showToast('Fabrication job deleted successfully', 'success');
         setJobs(prev => prev.filter(j => j._id !== jobToDelete._id));
+        setAllJobsData(prev => prev.filter(j => j._id !== jobToDelete._id));
+        setSubTabsStale(true);
         fetchJobs();
-        fetchAllJobsData();
       } else {
         showToast(res?.message || 'Failed to delete fabrication job', 'error');
       }
@@ -462,13 +506,25 @@ const FabricationPage = () => {
     });
   }, [allClientPayments, paymentsJobFilter, paymentsSearch]);
 
-  // Aggregated totals
-  const totalPurchasesSum = useMemo(() => allPurchases.reduce((s, p) => s + (Number(p.amount) || 0), 0), [allPurchases]);
+  // Aggregated totals (uses loaded sub-ledger data when fresh, else fast metrics summary)
+  const useLiveSubTabs = allJobsLoaded && !subTabsStale;
+  const totalPurchasesSum = useMemo(() => (
+    useLiveSubTabs ? allPurchases.reduce((s, p) => s + (Number(p.amount) || 0), 0) : (metrics.totalPurchasesSum ?? 0)
+  ), [useLiveSubTabs, allPurchases, metrics.totalPurchasesSum]);
   const grossWagesSum = useMemo(() => allDailyWages.reduce((s, w) => s + (Number(w.totalWage) || 0), 0), [allDailyWages]);
-  const totalWageCreditsSum = useMemo(() => (jobs || []).reduce((s, j) => s + (Number(j.financials?.totalWageCredit) || 0), 0), [jobs]);
-  const totalWagesSum = Math.max(0, grossWagesSum - totalWageCreditsSum);
-  const totalSiteExpSum = useMemo(() => allSiteExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0), [allSiteExpenses]);
-  const totalPaymentsSum = useMemo(() => allClientPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0), [allClientPayments]);
+  const totalWageCreditsSum = useMemo(() => (allJobsData || []).reduce((s, j) => s + (Number(j.financials?.totalWageCredit) || 0), 0), [allJobsData]);
+  const totalWagesSum = useLiveSubTabs ? Math.max(0, grossWagesSum - totalWageCreditsSum) : (metrics.totalWagesSum ?? 0);
+  const totalSiteExpSum = useMemo(() => (
+    useLiveSubTabs ? allSiteExpenses.reduce((s, e) => s + (Number(e.amount) || 0), 0) : (metrics.totalSiteExpSum ?? 0)
+  ), [useLiveSubTabs, allSiteExpenses, metrics.totalSiteExpSum]);
+  const totalPaymentsSum = useMemo(() => (
+    useLiveSubTabs ? allClientPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0) : (metrics.totalPaymentsSum ?? 0)
+  ), [useLiveSubTabs, allClientPayments, metrics.totalPaymentsSum]);
+
+  const purchasesBadgeCount = useLiveSubTabs ? allPurchases.length : (metrics.purchasesCount ?? 0);
+  const wagesBadgeCount = useLiveSubTabs ? allDailyWages.length : (metrics.wagesCount ?? 0);
+  const siteExpBadgeCount = useLiveSubTabs ? allSiteExpenses.length : (metrics.siteExpensesCount ?? 0);
+  const paymentsBadgeCount = useLiveSubTabs ? allClientPayments.length : (metrics.paymentsCount ?? 0);
 
   return (
     <div className="p-4 sm:p-6 lg:p-8 space-y-6 max-w-7xl mx-auto">
@@ -494,7 +550,7 @@ const FabricationPage = () => {
           <button
             onClick={() => {
               fetchJobs();
-              fetchAllJobsData();
+              setSubTabsStale(true);
             }}
             disabled={loading || loadingAll}
             className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-50 transition-colors cursor-pointer"
@@ -605,7 +661,7 @@ const FabricationPage = () => {
           }`}
         >
           <ShoppingCart size={15} />
-          <span>Purchases ({allPurchases.length})</span>
+          <span>Purchases ({purchasesBadgeCount})</span>
           <span className={`text-[10px] px-2 py-0.5 rounded-md font-mono ${
             activeMainTab === 'purchases' ? 'bg-purple-700 text-white' : 'bg-purple-50 dark:bg-purple-950/60 text-purple-600 dark:text-purple-400'
           }`}>
@@ -622,7 +678,7 @@ const FabricationPage = () => {
           }`}
         >
           <Users size={15} />
-          <span>Daily Wages ({allDailyWages.length})</span>
+          <span>Daily Wages ({wagesBadgeCount})</span>
           <span className={`text-[10px] px-2 py-0.5 rounded-md font-mono ${
             activeMainTab === 'wages' ? 'bg-blue-700 text-white' : 'bg-blue-50 dark:bg-blue-950/60 text-blue-600 dark:text-blue-400'
           }`}>
@@ -639,7 +695,7 @@ const FabricationPage = () => {
           }`}
         >
           <MapPin size={15} />
-          <span>Site Expenses ({allSiteExpenses.length})</span>
+          <span>Site Expenses ({siteExpBadgeCount})</span>
           <span className={`text-[10px] px-2 py-0.5 rounded-md font-mono ${
             activeMainTab === 'site-expenses' ? 'bg-rose-700 text-white' : 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-400'
           }`}>
@@ -656,7 +712,7 @@ const FabricationPage = () => {
           }`}
         >
           <CreditCard size={15} />
-          <span>Client Receipts ({allClientPayments.length})</span>
+          <span>Client Receipts ({paymentsBadgeCount})</span>
           <span className={`text-[10px] px-2 py-0.5 rounded-md font-mono ${
             activeMainTab === 'payments' ? 'bg-emerald-700 text-white' : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400'
           }`}>
@@ -687,7 +743,10 @@ const FabricationPage = () => {
               {['All', 'Confirmed / In Progress', 'Quotation Stage', 'Completed', 'On Hold'].map((status) => (
                 <button
                   key={status}
-                  onClick={() => setStatusFilter(status)}
+                  onClick={() => {
+                    setStatusFilter(status);
+                    setCurrentPage(1);
+                  }}
                   className={`px-3 py-1.5 rounded-xl text-xs font-medium whitespace-nowrap transition-all cursor-pointer ${
                     statusFilter === status
                       ? 'bg-indigo-600 text-white shadow-xs'
@@ -874,10 +933,24 @@ const FabricationPage = () => {
         </div>
       )}
 
+      {/* Lazy Sub-Tabs Loader / Refresh Indicator */}
+      {activeMainTab !== 'jobs' && loadingAll && !allJobsLoaded && (
+        <div className="h-64 flex flex-col items-center justify-center text-slate-500 bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800">
+          <Loader2 size={32} className="animate-spin text-indigo-600 mb-2" />
+          <p className="text-sm font-medium">Loading sub-ledger records...</p>
+        </div>
+      )}
+      {activeMainTab !== 'jobs' && loadingAll && allJobsLoaded && (
+        <div className="flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-xs font-semibold text-indigo-700 dark:text-indigo-300">
+          <Loader2 size={14} className="animate-spin" />
+          <span>Refreshing latest sub-tab records...</span>
+        </div>
+      )}
+
       {/* ──────────────────────────────────────────────────────────────────────────
           TAB 2: MATERIAL PURCHASES (SEPARATELY)
       ────────────────────────────────────────────────────────────────────────── */}
-      {activeMainTab === 'purchases' && (
+      {activeMainTab === 'purchases' && (allJobsLoaded || !loadingAll) && (
         <div className="space-y-4">
           {/* Purchases Toolbar */}
           <div className="flex flex-col md:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
@@ -1025,7 +1098,7 @@ const FabricationPage = () => {
       {/* ──────────────────────────────────────────────────────────────────────────
           TAB 3: DAILY WAGES (SEPARATELY)
       ────────────────────────────────────────────────────────────────────────── */}
-      {activeMainTab === 'wages' && (
+      {activeMainTab === 'wages' && (allJobsLoaded || !loadingAll) && (
         <div className="space-y-4">
           {/* Wages Toolbar */}
           <div className="flex flex-col md:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
@@ -1171,7 +1244,7 @@ const FabricationPage = () => {
       {/* ──────────────────────────────────────────────────────────────────────────
           TAB 4: SITE EXPENSES (SEPARATELY)
       ────────────────────────────────────────────────────────────────────────── */}
-      {activeMainTab === 'site-expenses' && (
+      {activeMainTab === 'site-expenses' && (allJobsLoaded || !loadingAll) && (
         <div className="space-y-4">
           {/* Site Expenses Toolbar */}
           <div className="flex flex-col md:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">
@@ -1304,7 +1377,7 @@ const FabricationPage = () => {
       {/* ──────────────────────────────────────────────────────────────────────────
           TAB 5: CLIENT PAYMENTS / AMOUNT GIVEN (SEPARATELY)
       ────────────────────────────────────────────────────────────────────────── */}
-      {activeMainTab === 'payments' && (
+      {activeMainTab === 'payments' && (allJobsLoaded || !loadingAll) && (
         <div className="space-y-4">
           {/* Client Payments Toolbar */}
           <div className="flex flex-col md:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs">

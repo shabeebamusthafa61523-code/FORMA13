@@ -4,6 +4,8 @@ import {
   deleteClientPaymentFromIncome,
   syncPurchaseOrExpense,
   deletePurchaseOrExpense,
+  recalculatePurchaseCreditSettlement,
+  clearPurchaseSettlementPayments,
   syncWageToSalaryAndExpense,
   deleteWageFromSalaryAndExpense,
   deleteEntireJobFinancials,
@@ -140,15 +142,32 @@ const generateJobId = async () => {
 // 1. Get all fabrication jobs with filters & top metrics
 export const getFabricationJobs = async (req, res) => {
   try {
-    try {
-      await syncAllConfirmedLeadsToClients();
-    } catch (syncErr) {
-      console.warn('Auto-sync confirmed leads to workspace warning:', syncErr.message);
+    const {
+      search,
+      status,
+      startDate,
+      endDate,
+      page = 1,
+      limit = 50,
+      summaryOnly,
+      subLedgersOnly,
+      skipMetrics,
+      skipSync
+    } = req.query;
+
+    const isSubLedgerReq = subLedgersOnly === 'true';
+    const isSummaryReq = summaryOnly === 'true';
+
+    if (skipSync !== 'true' && !isSubLedgerReq) {
+      try {
+        await syncAllConfirmedLeadsToClients();
+      } catch (syncErr) {
+        console.warn('Auto-sync confirmed leads to workspace warning:', syncErr.message);
+      }
     }
 
-    const { search, status, startDate, endDate, page = 1, limit = 50 } = req.query;
-
-    const query = { jobId: { $nin: ['FAB-GLOBAL-CONFIG', 'FAB-CONFIG-MASTER'] } };
+    const baseNonConfigQuery = { jobId: { $nin: ['FAB-GLOBAL-CONFIG', 'FAB-CONFIG-MASTER'] } };
+    const query = { ...baseNonConfigQuery };
 
     if (startDate || endDate) {
       query.startDate = {};
@@ -171,40 +190,150 @@ export const getFabricationJobs = async (req, res) => {
       ];
     }
 
-    const skip = (parseInt(page, 10) - 1) * parseInt(limit, 10);
+    const parsedPage = Math.max(1, parseInt(page, 10) || 1);
+    const parsedLimit = Math.max(1, parseInt(limit, 10) || 50);
+    const skip = (parsedPage - 1) * parsedLimit;
 
-    const [jobs, totalCount, allJobsForMetrics] = await Promise.all([
-      FabricationJob.find(query)
-        .sort({ startDate: -1, createdAt: -1 })
-        .skip(skip)
-        .limit(parseInt(limit, 10))
-        .lean(),
+    let jobsQuery = FabricationJob.find(query)
+      .sort({ startDate: -1, createdAt: -1 })
+      .skip(skip)
+      .limit(parsedLimit);
+
+    if (isSummaryReq) {
+      jobsQuery = jobsQuery.select('-quotationItems -dailyWages -wageCredits -purchasesAndExpenses -clientPayments -terms');
+    } else if (isSubLedgerReq) {
+      jobsQuery = jobsQuery.select('_id jobId jobTitle clientName clientPhone status startDate purchasesAndExpenses dailyWages clientPayments financials');
+    }
+
+    const shouldFetchMetrics = skipMetrics !== 'true' && !isSubLedgerReq;
+
+    const metricsPipeline = [
+      { $match: baseNonConfigQuery },
+      {
+        $project: {
+          status: 1,
+          financials: 1,
+          purchasesCount: {
+            $size: {
+              $filter: {
+                input: { $ifNull: ['$purchasesAndExpenses', []] },
+                as: 'pe',
+                cond: { $eq: ['$$pe.type', 'Purchase'] }
+              }
+            }
+          },
+          purchasesSum: {
+            $sum: {
+              $map: {
+                input: {
+                  $filter: {
+                    input: { $ifNull: ['$purchasesAndExpenses', []] },
+                    as: 'pe',
+                    cond: { $eq: ['$$pe.type', 'Purchase'] }
+                  }
+                },
+                as: 'p',
+                in: { $ifNull: ['$$p.amount', 0] }
+              }
+            }
+          },
+          siteExpensesCount: {
+            $size: {
+              $filter: {
+                input: { $ifNull: ['$purchasesAndExpenses', []] },
+                as: 'pe',
+                cond: { $eq: ['$$pe.type', 'Expense'] }
+              }
+            }
+          },
+          siteExpensesSum: {
+            $sum: {
+              $map: {
+                input: {
+                  $filter: {
+                    input: { $ifNull: ['$purchasesAndExpenses', []] },
+                    as: 'pe',
+                    cond: { $eq: ['$$pe.type', 'Expense'] }
+                  }
+                },
+                as: 'se',
+                in: { $ifNull: ['$$se.amount', 0] }
+              }
+            }
+          },
+          wagesCount: { $size: { $ifNull: ['$dailyWages', []] } },
+          wagesSum: {
+            $sum: {
+              $map: {
+                input: { $ifNull: ['$dailyWages', []] },
+                as: 'w',
+                in: { $ifNull: ['$$w.totalWage', 0] }
+              }
+            }
+          },
+          paymentsCount: { $size: { $ifNull: ['$clientPayments', []] } },
+          paymentsSum: {
+            $sum: {
+              $map: {
+                input: { $ifNull: ['$clientPayments', []] },
+                as: 'cp',
+                in: { $ifNull: ['$$cp.amount', 0] }
+              }
+            }
+          }
+        }
+      },
+      {
+        $group: {
+          _id: null,
+          totalJobs: { $sum: 1 },
+          activeJobs: { $sum: { $cond: [{ $eq: ['$status', 'Confirmed / In Progress'] }, 1, 0] } },
+          completedJobs: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
+          totalQuoted: { $sum: { $ifNull: ['$financials.totalQuotation', 0] } },
+          totalReceived: { $sum: { $ifNull: ['$financials.totalAmountReceived', 0] } },
+          totalDirectCost: { $sum: { $ifNull: ['$financials.totalDirectCost', 0] } },
+          totalBalanceDue: { $sum: { $ifNull: ['$financials.balanceDue', 0] } },
+          totalNetProfit: { $sum: { $ifNull: ['$financials.netProfit', 0] } },
+          purchasesCount: { $sum: '$purchasesCount' },
+          totalPurchasesSum: { $sum: '$purchasesSum' },
+          wagesCount: { $sum: '$wagesCount' },
+          totalWagesSum: { $sum: '$wagesSum' },
+          totalWageCredit: { $sum: { $ifNull: ['$financials.totalWageCredit', 0] } },
+          siteExpensesCount: { $sum: '$siteExpensesCount' },
+          totalSiteExpSum: { $sum: '$siteExpensesSum' },
+          paymentsCount: { $sum: '$paymentsCount' },
+          totalPaymentsSum: { $sum: '$paymentsSum' }
+        }
+      }
+    ];
+
+    const [jobs, totalCount, aggResult] = await Promise.all([
+      jobsQuery.lean(),
       FabricationJob.countDocuments(query),
-      FabricationJob.find({ jobId: { $nin: ['FAB-GLOBAL-CONFIG', 'FAB-CONFIG-MASTER'] } }, 'status financials').lean()
+      shouldFetchMetrics ? FabricationJob.aggregate(metricsPipeline) : Promise.resolve([])
     ]);
 
-    // Aggregate overall KPI metrics across all jobs
-    const metrics = allJobsForMetrics.reduce((acc, job) => {
-      const f = job.financials || {};
-      acc.totalJobs += 1;
-      if (job.status === 'Confirmed / In Progress') acc.activeJobs += 1;
-      if (job.status === 'Completed') acc.completedJobs += 1;
-      acc.totalQuoted += (f.totalQuotation || 0);
-      acc.totalReceived += (f.totalAmountReceived || 0);
-      acc.totalDirectCost += (f.totalDirectCost || 0);
-      acc.totalBalanceDue += (f.balanceDue || 0);
-      acc.totalNetProfit += (f.netProfit || 0);
-      return acc;
-    }, {
-      totalJobs: 0,
-      activeJobs: 0,
-      completedJobs: 0,
-      totalQuoted: 0,
-      totalReceived: 0,
-      totalDirectCost: 0,
-      totalBalanceDue: 0,
-      totalNetProfit: 0
-    });
+    const aggRow = aggResult[0] || {};
+    const metrics = shouldFetchMetrics
+      ? {
+          totalJobs: aggRow.totalJobs || 0,
+          activeJobs: aggRow.activeJobs || 0,
+          completedJobs: aggRow.completedJobs || 0,
+          totalQuoted: aggRow.totalQuoted || 0,
+          totalReceived: aggRow.totalReceived || 0,
+          totalDirectCost: aggRow.totalDirectCost || 0,
+          totalBalanceDue: aggRow.totalBalanceDue || 0,
+          totalNetProfit: aggRow.totalNetProfit || 0,
+          purchasesCount: aggRow.purchasesCount || 0,
+          totalPurchasesSum: aggRow.totalPurchasesSum || 0,
+          wagesCount: aggRow.wagesCount || 0,
+          totalWagesSum: Math.max(0, (aggRow.totalWagesSum || 0) - (aggRow.totalWageCredit || 0)),
+          siteExpensesCount: aggRow.siteExpensesCount || 0,
+          totalSiteExpSum: aggRow.totalSiteExpSum || 0,
+          paymentsCount: aggRow.paymentsCount || 0,
+          totalPaymentsSum: aggRow.totalPaymentsSum || 0
+        }
+      : undefined;
 
     return res.status(200).json({
       success: true,
@@ -212,11 +341,11 @@ export const getFabricationJobs = async (req, res) => {
         jobs,
         pagination: {
           total: totalCount,
-          page: parseInt(page, 10),
-          limit: parseInt(limit, 10),
-          pages: Math.ceil(totalCount / parseInt(limit, 10))
+          page: parsedPage,
+          limit: parsedLimit,
+          pages: Math.ceil(totalCount / parsedLimit)
         },
-        metrics
+        ...(metrics ? { metrics } : {})
       }
     });
   } catch (error) {
@@ -846,6 +975,7 @@ export const addDailyWage = async (req, res) => {
       overtimeRate = 0,
       totalWage,
       advanceDeducted: requestedAdvanceDeducted,
+      paymentMode = 'Cash',
       notes = ''
     } = req.body;
 
@@ -882,6 +1012,7 @@ export const addDailyWage = async (req, res) => {
       totalWage: calcWage,
       advanceDeducted: advResult.advanceDeducted,
       netPayable: advResult.netPayable,
+      paymentMode: paymentMode || 'Cash',
       notes
     });
 
@@ -923,6 +1054,7 @@ export const updateDailyWage = async (req, res) => {
       overtimeRate,
       totalWage,
       advanceDeducted: requestedAdvanceDeducted,
+      paymentMode,
       notes
     } = req.body;
 
@@ -940,6 +1072,7 @@ export const updateDailyWage = async (req, res) => {
     if (dailyRate !== undefined) wage.dailyRate = Number(dailyRate);
     if (overtimeHours !== undefined) wage.overtimeHours = Number(overtimeHours);
     if (overtimeRate !== undefined) wage.overtimeRate = Number(overtimeRate);
+    if (paymentMode !== undefined) wage.paymentMode = paymentMode || 'Cash';
     if (notes !== undefined) wage.notes = notes;
 
     if (totalWage !== undefined && totalWage !== null && totalWage !== '') {
@@ -1101,8 +1234,9 @@ export const addPurchaseExpense = async (req, res) => {
       ? Number(amount)
       : (Number(quantity) * Number(rate));
 
+    let vendorDoc = null;
     if (vendorName && vendorName.trim()) {
-      await ensureVendorExists(vendorName, category);
+      vendorDoc = await ensureVendorExists(vendorName, category);
     }
 
     job.purchasesAndExpenses.push({
@@ -1110,6 +1244,7 @@ export const addPurchaseExpense = async (req, res) => {
       type,
       category,
       itemDescription: finalDescription,
+      vendor: vendorDoc ? vendorDoc._id : null,
       vendorName,
       billNumber,
       quantity: (quantity !== undefined && quantity !== null && quantity !== '') ? Number(quantity) : 0,
@@ -1171,7 +1306,10 @@ export const updatePurchaseExpense = async (req, res) => {
     if (vendorName !== undefined) {
       entry.vendorName = vendorName;
       if (vendorName && vendorName.trim()) {
-        await ensureVendorExists(vendorName, category || entry.category);
+        const vendorDoc = await ensureVendorExists(vendorName, category || entry.category);
+        entry.vendor = vendorDoc ? vendorDoc._id : null;
+      } else {
+        entry.vendor = null;
       }
     }
     if (billNumber !== undefined) entry.billNumber = billNumber;
@@ -1179,47 +1317,48 @@ export const updatePurchaseExpense = async (req, res) => {
     if (unit !== undefined) entry.unit = unit;
     if (rate !== undefined) entry.rate = Number(rate);
     if (paymentMode !== undefined) {
+      const prevPaymentMode = entry.paymentMode || '';
+      const wasCredit = /credit/i.test(prevPaymentMode);
+      const isNowCredit = /credit/i.test(paymentMode);
       entry.paymentMode = paymentMode;
-      if (/credit/i.test(paymentMode)) {
+
+      if (isNowCredit) {
         entry.isCreditPurchase = true;
-        if (entry.creditSettlement) {
-          // If this item was previously settled, delete the linked SupplierPayment so Suppliers reflects the due amount
-          if (entry.creditSettlement.supplierPaymentId) {
-            try {
-              await SupplierPayment.findByIdAndDelete(entry.creditSettlement.supplierPaymentId);
-            } catch (delErr) {
-              console.error('[updatePurchaseExpense] Error deleting supplier payment:', delErr);
-            }
-            entry.creditSettlement.supplierPaymentId = null;
-          }
-          entry.creditSettlement.isSettled = false;
-          entry.creditSettlement.settledDate = null;
-          entry.creditSettlement.settledPaymentMode = '';
-          entry.creditSettlement.settledAmount = 0;
-          entry.creditSettlement.referenceNo = '';
+        if (!wasCredit || req.body.revertToCredit === true) {
+          // Transitioning from settled/non-credit mode back to Credit/Pay Later: clear payments & SupplierPayment logs
+          await clearPurchaseSettlementPayments(entry, SupplierPayment);
         }
       } else {
         entry.isCreditPurchase = false;
-        if (entry.creditSettlement) {
-          if (entry.creditSettlement.supplierPaymentId) {
-            try {
-              await SupplierPayment.findByIdAndDelete(entry.creditSettlement.supplierPaymentId);
-            } catch (delErr) {
-              console.error('[updatePurchaseExpense] Error deleting supplier payment:', delErr);
-            }
-            entry.creditSettlement.supplierPaymentId = null;
-          }
-          entry.creditSettlement.isSettled = false;
-        }
+        await clearPurchaseSettlementPayments(entry, SupplierPayment);
       }
     }
     if (receiptUrl !== undefined) entry.receiptUrl = receiptUrl;
     if (notes !== undefined) entry.notes = notes;
 
+    let nextAmount = entry.amount;
     if (amount !== undefined && amount !== null && amount !== '') {
-      entry.amount = Number(amount);
+      nextAmount = Number(amount);
     } else if (quantity !== undefined || rate !== undefined) {
-      entry.amount = entry.quantity * entry.rate;
+      nextAmount = entry.quantity * entry.rate;
+    }
+
+    if (/credit/i.test(entry.paymentMode || '') || entry.isCreditPurchase) {
+      const alreadyPaid = (entry.payments && entry.payments.length > 0)
+        ? entry.payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
+        : Number(entry.creditSettlement?.settledAmount || 0);
+      if (nextAmount + 0.01 < alreadyPaid) {
+        return res.status(400).json({
+          success: false,
+          message: `Bill amount (₹${nextAmount}) cannot be less than already settled total (₹${alreadyPaid}). Delete or adjust payment logs first.`
+        });
+      }
+    }
+
+    entry.amount = nextAmount;
+
+    if (/credit/i.test(entry.paymentMode || '') && Array.isArray(entry.payments) && entry.payments.length > 0) {
+      recalculatePurchaseCreditSettlement(entry);
     }
 
     await job.save();
@@ -1246,11 +1385,11 @@ export const deletePurchaseExpense = async (req, res) => {
     if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
 
     const entryToDelete = job.purchasesAndExpenses.id(expenseId);
-    if (entryToDelete && entryToDelete.creditSettlement?.supplierPaymentId) {
+    if (entryToDelete) {
       try {
-        await SupplierPayment.findByIdAndDelete(entryToDelete.creditSettlement.supplierPaymentId);
+        await clearPurchaseSettlementPayments(entryToDelete, SupplierPayment);
       } catch (delErr) {
-        console.error('[deletePurchaseExpense] Error deleting supplier payment:', delErr);
+        console.error('[deletePurchaseExpense] Error deleting supplier payments:', delErr);
       }
     }
 
@@ -2042,6 +2181,9 @@ export const settleJobPurchaseCredit = async (req, res) => {
     const vName = (item.vendorName || '').trim();
     if (vName) {
       vendor = await ensureVendorExists(vName, item.category);
+      if (vendor && !item.vendor) {
+        item.vendor = vendor._id;
+      }
     }
 
     // 2. Create SupplierPayment
@@ -2130,12 +2272,7 @@ export const deletePurchasePaymentLog = async (req, res) => {
       payLog.deleteOne();
     }
 
-    const newTotalPaid = (item.payments || []).reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
-    const originalAmount = Number(item.amount || 0);
-    const remainingBalance = Math.max(0, Math.round((originalAmount - newTotalPaid) * 100) / 100);
-
-    item.creditSettlement.isSettled = remainingBalance === 0 && newTotalPaid > 0;
-    item.creditSettlement.settledAmount = newTotalPaid;
+    recalculatePurchaseCreditSettlement(item);
 
     await job.save();
     await syncPurchaseOrExpense(job, item);

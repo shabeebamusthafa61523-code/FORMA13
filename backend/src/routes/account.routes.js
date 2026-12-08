@@ -54,6 +54,7 @@ import {
   getSupplierPayments,
   deleteSupplierPayment,
   settleSupplierCredit,
+  revertSettledSupplierCredit,
   getSupplierLedger,
   createVendor,
   updateVendor,
@@ -198,6 +199,7 @@ router.post('/vendors/:id/credits', recordSupplierCredit);
 router.delete('/vendors/:id/credits/:creditId', deleteSupplierCredit);
 router.post('/vendors/:id/payments', recordSupplierPayment);
 router.post('/vendors/:id/settle-credit', settleSupplierCredit);
+router.post('/vendors/:id/revert-credit', revertSettledSupplierCredit);
 router.get('/vendors/:id/payments', getSupplierPayments);
 router.delete('/vendors/:id/payments/:paymentId', deleteSupplierPayment);
 router.get('/vendors/:id/ledger', getSupplierLedger);

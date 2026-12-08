@@ -2047,6 +2047,7 @@ const IncomeTab = ({ mode = 'sales' }) => {
                     className="w-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-2.5 py-2 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none cursor-pointer"
                   >
                     <option value="Paid">Paid (Generates Receipt)</option>
+                    <option value="Partially Paid">Partially Paid</option>
                     <option value="Pending">Pending (Invoice Only)</option>
                     <option value="Draft">Draft</option>
                   </select>
