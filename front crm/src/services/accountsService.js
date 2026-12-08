@@ -342,6 +342,11 @@ export const settleSupplierCredit = async (vendorId, data) => {
   return response.data;
 };
 
+export const revertSupplierCredit = async (vendorId, data) => {
+  const response = await safePost(`/vendors/${vendorId}/revert-credit`, data);
+  return response.data;
+};
+
 export const getAdditionalIncomes = async (params = {}) => {
   const response = await safeGet('/additional-income', params);
   return response.data;

@@ -35,6 +35,16 @@ const vendorSchema = new mongoose.Schema({
     type: Number,
     default: 0
   },
+  openingBalancePayments: [{
+    date: { type: Date, default: Date.now },
+    amount: { type: Number, required: true, min: 0 },
+    paymentMode: { type: String, default: 'Bank Transfer', trim: true },
+    referenceNo: { type: String, default: '', trim: true },
+    notes: { type: String, default: '', trim: true },
+    supplierPaymentId: { type: mongoose.Schema.Types.ObjectId, ref: 'SupplierPayment', default: null },
+    recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    createdAt: { type: Date, default: Date.now }
+  }],
   creditLimit: {
     type: Number,
     default: 0

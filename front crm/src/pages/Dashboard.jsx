@@ -134,6 +134,7 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
   const [isBankModalOpen, setIsBankModalOpen] = useState(false);
   const [editingBankAmount, setEditingBankAmount] = useState('');
   const [savingBank, setSavingBank] = useState(false);
+  const [liquidReconciledAt, setLiquidReconciledAt] = useState(null);
 
   const navigate = useNavigate();
 
@@ -512,6 +513,9 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
             } else {
               currentBankInHand = Math.round((retainedSurplusVal - currentCashInHand) * 100) / 100;
             }
+            if (lData.reconciledAt) {
+              setLiquidReconciledAt(lData.reconciledAt);
+            }
           }
         }
         const totalLiquidPool = Math.round((currentCashInHand + currentBankInHand) * 100) / 100;
@@ -740,17 +744,21 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
         const nextCash = Number(data.cashAmount ?? 0);
         const nextBank = Number(data.bankAmount ?? 0);
         const nextPool = Number(data.totalLiquid ?? (nextCash + nextBank));
+        const nextRetained = Number(data.retainedSurplus ?? nextPool);
         const fmt = (n) => (n < 0 ? '-' : '') + formatINR(Math.abs(n));
 
         setEditingCashAmount(String(nextCash));
         setEditingBankAmount(String(nextBank));
+        if (data.reconciledAt) {
+          setLiquidReconciledAt(data.reconciledAt);
+        }
         setFinancialMetrics(prev => ({
           ...prev,
           liquidPosition: {
             ...prev.liquidPosition,
             amount: nextCash,
             formatted: fmt(nextCash),
-            subtext: `Liquid Position • Retained Surplus: ${fmt(nextPool)}`
+            subtext: `Liquid Position • Retained Surplus: ${fmt(nextRetained)}`
           },
           upiBankAmount: {
             ...prev.upiBankAmount,
@@ -2451,6 +2459,11 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
                 <p className="text-[11px] text-slate-400 mt-1.5">
                   Cash in Bank / UPI automatically balances to match your Retained Surplus. Future Cash transactions will add/deduct from Cash in Hand, and Bank/UPI transactions from Cash in Bank / UPI.
                 </p>
+                {liquidReconciledAt && (
+                  <p className="text-[11px] text-teal-600 dark:text-teal-400 font-medium mt-1">
+                    Last reconciled: {new Date(liquidReconciledAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                  </p>
+                )}
                 {(() => {
                   const pool = (financialMetrics.liquidPosition?.amount ?? 0) + (financialMetrics.upiBankAmount?.amount ?? 0);
                   const previewCash = editingCashAmount === '' || isNaN(Number(editingCashAmount))
@@ -2549,6 +2562,11 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
                 <p className="text-[11px] text-slate-400 mt-1.5">
                   Cash in Hand automatically balances to match your Retained Surplus. Future Bank/UPI transactions will add/deduct from Cash in Bank / UPI, and Cash transactions from Cash in Hand.
                 </p>
+                {liquidReconciledAt && (
+                  <p className="text-[11px] text-indigo-600 dark:text-indigo-400 font-medium mt-1">
+                    Last reconciled: {new Date(liquidReconciledAt).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })}
+                  </p>
+                )}
                 {(() => {
                   const pool = (financialMetrics.liquidPosition?.amount ?? 0) + (financialMetrics.upiBankAmount?.amount ?? 0);
                   const previewBank = editingBankAmount === '' || isNaN(Number(editingBankAmount))

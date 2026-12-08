@@ -43,6 +43,11 @@ const dailyWageSchema = new mongoose.Schema({
   totalWage: { type: Number, required: true, default: 0, min: 0 },
   advanceDeducted: { type: Number, default: 0, min: 0 },
   netPayable: { type: Number, default: 0, min: 0 },
+  paymentMode: {
+    type: String,
+    enum: ['Cash', 'UPI', 'Bank Transfer', 'Cheque'],
+    default: 'Cash'
+  },
   notes: { type: String, default: '', trim: true }
 }, { _id: true, timestamps: true });
 
@@ -69,6 +74,7 @@ const purchaseExpenseSchema = new mongoose.Schema({
     trim: true
   },
   itemDescription: { type: String, default: '', trim: true },
+  vendor: { type: mongoose.Schema.Types.ObjectId, ref: 'Vendor', default: null },
   vendorName: { type: String, default: '', trim: true },
   billNumber: { type: String, default: '', trim: true },
   quantity: { type: Number, default: 1, min: 0 },
@@ -320,6 +326,8 @@ fabricationJobSchema.pre('save', function () {
 
 fabricationJobSchema.index({ startDate: -1 });
 fabricationJobSchema.index({ createdAt: -1 });
+fabricationJobSchema.index({ startDate: -1, createdAt: -1 });
+fabricationJobSchema.index({ status: 1, startDate: -1, createdAt: -1 });
 const FabricationJob = mongoose.model('FabricationJob', fabricationJobSchema);
 
 export default FabricationJob;

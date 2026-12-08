@@ -105,6 +105,24 @@ const expenseSchema = new mongoose.Schema({
     enum: ['APPROVED', 'PENDING', 'REJECTED', 'COMPLETED'],
     default: 'PENDING'
   },
+  creditSettledAmount: {
+    type: Number,
+    default: null
+  },
+  creditSettlementBreakdown: {
+    cashAmount: { type: Number, default: 0 },
+    bankAmount: { type: Number, default: 0 }
+  },
+  creditPayments: [{
+    date: { type: Date, default: Date.now },
+    amount: { type: Number, required: true, min: 0 },
+    paymentMode: { type: String, default: 'Bank Transfer', trim: true },
+    referenceNo: { type: String, default: '', trim: true },
+    notes: { type: String, default: '', trim: true },
+    supplierPaymentId: { type: mongoose.Schema.Types.ObjectId, ref: 'SupplierPayment', default: null },
+    recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    createdAt: { type: Date, default: Date.now }
+  }],
   actionBy: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'User'

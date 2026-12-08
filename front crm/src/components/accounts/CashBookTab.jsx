@@ -46,8 +46,18 @@ const CashBookTab = () => {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
 
+  const getISTDateKey = (val = new Date()) => {
+    try {
+      const d = val instanceof Date ? val : new Date(val);
+      if (isNaN(d.getTime())) return '';
+      return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(d);
+    } catch {
+      return '';
+    }
+  };
+
   // Day Book Date Filtering
-  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().split('T')[0]);
+  const [selectedDate, setSelectedDate] = useState(() => getISTDateKey(new Date()));
 
   // Filters & Sorting
   const [entryTypeFilter, setEntryTypeFilter] = useState(''); // '' (All), 'INCOME', 'EXPENSE', 'PURCHASE'
@@ -69,9 +79,33 @@ const CashBookTab = () => {
   const fetchCashBook = async () => {
     setLoading(true);
     setError('');
+    const effectiveStartDate = startDate || selectedDate;
+    const effectiveEndDate = endDate || selectedDate;
+    const matchesLocalFilters = (entry) => {
+      if (effectiveStartDate || effectiveEndDate) {
+        const dKey = getISTDateKey(entry.date);
+        if (!dKey) return false;
+        if (effectiveStartDate && dKey < effectiveStartDate) return false;
+        if (effectiveEndDate && dKey > effectiveEndDate) return false;
+      }
+      if (filterMode === 'Cash' && !/^cash$/i.test(String(entry.paymentMode || '').trim())) return false;
+      if (filterMode === 'UPI_BANK' && /^cash$/i.test(String(entry.paymentMode || '').trim())) return false;
+      if (entryTypeFilter === 'INCOME' && entry.entryType !== 'INCOME') return false;
+      if (entryTypeFilter === 'EXPENSE' && (entry.entryType !== 'EXPENSE' || entry.isPurchase)) return false;
+      if (entryTypeFilter === 'PURCHASE' && !(entry.entryType === 'EXPENSE' && entry.isPurchase)) return false;
+      return true;
+    };
+
     try {
       const [cashRes, catRes] = await Promise.all([
-        getCashBook({ entryType: entryTypeFilter === 'PURCHASE' ? 'PURCHASE' : entryTypeFilter, type: filterType, category: filterCategory, paymentMode: filterMode, startDate, endDate }),
+        getCashBook({
+          entryType: entryTypeFilter === 'PURCHASE' ? 'PURCHASE' : entryTypeFilter,
+          type: filterType,
+          category: filterCategory,
+          paymentMode: filterMode,
+          startDate: effectiveStartDate,
+          endDate: effectiveEndDate
+        }),
         getExpenseCategories()
       ]);
 
@@ -94,7 +128,7 @@ const CashBookTab = () => {
             date: p.date || p.purchaseDate || p.createdAt,
             referenceNo: p.billNo || p.referenceNo || 'PUR-LOCAL',
             description: p.description || p.itemName || p.remarks || ''
-          }));
+          })).filter(matchesLocalFilters);
 
           const existingIds = new Set(backendEntries.map(e => String(e._id)));
           formattedLocalPurchases.forEach(p => {
@@ -124,7 +158,7 @@ const CashBookTab = () => {
             date: c.date || c.createdAt,
             referenceNo: c.voucherNo || c.referenceNo || 'CAP-LOCAL',
             description: `Capital Contribution: ${c.remarks || ''}`
-          }));
+          })).filter(matchesLocalFilters);
 
           const existingIds = new Set(backendEntries.map(e => String(e._id)));
           formattedCapital.forEach(c => {
@@ -221,7 +255,7 @@ const CashBookTab = () => {
 
   useEffect(() => {
     fetchCashBook();
-  }, [entryTypeFilter, filterType, filterCategory, filterMode, startDate, endDate]);
+  }, [entryTypeFilter, filterType, filterCategory, filterMode, startDate, endDate, selectedDate]);
 
   // Client-side search & sorting logic
   const filteredAndSortedData = useMemo(() => {
@@ -230,7 +264,7 @@ const CashBookTab = () => {
     if (selectedDate) {
       data = data.filter(item => {
         if (!item.date) return false;
-        const dStr = new Date(item.date).toISOString().split('T')[0];
+        const dStr = getISTDateKey(item.date);
         return dStr === selectedDate;
       });
     }
@@ -567,7 +601,10 @@ const CashBookTab = () => {
             <input
               type="date"
               value={startDate}
-              onChange={(e) => setStartDate(e.target.value)}
+              onChange={(e) => {
+                setSelectedDate('');
+                setStartDate(e.target.value);
+              }}
               className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-2 py-1 text-xs text-slate-700 dark:text-slate-300 focus:outline-none"
               title="Custom Start Date"
             />
@@ -575,7 +612,10 @@ const CashBookTab = () => {
             <input
               type="date"
               value={endDate}
-              onChange={(e) => setEndDate(e.target.value)}
+              onChange={(e) => {
+                setSelectedDate('');
+                setEndDate(e.target.value);
+              }}
               className="bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-xl px-2 py-1 text-xs text-slate-700 dark:text-slate-300 focus:outline-none"
               title="Custom End Date"
             />
