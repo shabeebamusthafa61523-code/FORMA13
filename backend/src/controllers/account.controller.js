@@ -2,6 +2,8 @@ import {
   syncPurchaseOrExpense,
   recalculatePurchaseCreditSettlement,
   clearPurchaseSettlementPayments,
+  collectSpAmountsFromPayments,
+  cleanupOrphanedSupplierPayments,
   buildExactVendorNameRegex,
   doesItemMatchVendor,
   getOpeningBalanceSummary,
@@ -12,6 +14,8 @@ import {
   getISTDayBounds,
   getAllocatedSupplierPaymentMap,
   getVendorAdvancePools,
+  loadSupplierAdvanceChunks,
+  sumSupplierAdvanceChunksInRange,
   ACTIVE_INCOME_QUERY,
   NON_REJECTED_EXPENSE_QUERY,
   getPaidIncomeAmount,
@@ -533,6 +537,72 @@ export const updateExpense = async (req, res) => {
       }
     }
 
+    let pendingSpCleanup = new Map();
+    const isSwitchingToCredit = paymentMode && /credit/i.test(paymentMode);
+    const isSwitchingOffCredit = paymentMode && !/credit/i.test(paymentMode);
+
+    if (expense.syncSource?.fabricationJobId && expense.syncSource?.fabricationItemId) {
+      const job = await FabricationJob.findOne({ jobId: expense.syncSource.fabricationJobId });
+      if (job) {
+        const jobItem = job.purchasesAndExpenses.id(expense.syncSource.fabricationItemId);
+        if (jobItem) {
+          const willClearPayments = Boolean(
+            paymentMode && (
+              !/credit/i.test(paymentMode) ||
+              (!/credit/i.test(jobItem.paymentMode || '') && /credit/i.test(paymentMode)) ||
+              req.body.revertToCredit === true
+            )
+          );
+          if (amount !== undefined && !willClearPayments && (/credit/i.test(jobItem.paymentMode || '') || jobItem.isCreditPurchase)) {
+            const alreadyPaid = (jobItem.payments && jobItem.payments.length > 0)
+              ? jobItem.payments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+              : Number(jobItem.creditSettlement?.settledAmount || 0);
+            if (Number(amount) + 0.01 < alreadyPaid) {
+              return res.status(400).json({
+                success: false,
+                message: `Expense amount (₹${Number(amount)}) cannot be less than already settled total (₹${alreadyPaid}).`
+              });
+            }
+          }
+
+          if (paymentMode) {
+            const wasCredit = /credit/i.test(jobItem.paymentMode || '');
+            const isNowCredit = /credit/i.test(paymentMode);
+            jobItem.paymentMode = paymentMode;
+            jobItem.isCreditPurchase = isNowCredit;
+            if (!isNowCredit || (!wasCredit && isNowCredit) || req.body.revertToCredit === true) {
+              pendingSpCleanup = await clearPurchaseSettlementPayments(jobItem, SupplierPayment, { deferCleanup: true });
+            }
+          }
+          if (amount !== undefined) jobItem.amount = Number(amount);
+          if (paidTo !== undefined) jobItem.vendorName = paidTo.trim();
+          if (/credit/i.test(jobItem.paymentMode || '') && Array.isArray(jobItem.payments) && jobItem.payments.length > 0) {
+            recalculatePurchaseCreditSettlement(jobItem);
+          }
+          await job.save();
+        }
+      }
+    } else if (Array.isArray(expense.creditPayments) && expense.creditPayments.length > 0) {
+      const willClearStandalone = Boolean(isSwitchingOffCredit || req.body.revertToCredit === true);
+      if (amount !== undefined && !willClearStandalone) {
+        const settledTotal = expense.creditPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0);
+        if (Number(amount) + 0.01 < settledTotal) {
+          return res.status(400).json({
+            success: false,
+            message: `Expense amount (₹${Number(amount)}) cannot be less than already settled total (₹${settledTotal}).`
+          });
+        }
+      }
+      if (willClearStandalone) {
+        pendingSpCleanup = collectSpAmountsFromPayments(expense.creditPayments);
+        expense.creditPayments = [];
+        expense.creditSettledAmount = isSwitchingToCredit ? 0 : null;
+        expense.creditSettlementBreakdown = { cashAmount: 0, bankAmount: 0 };
+      } else if (isSwitchingToCredit) {
+        recalculateStandaloneExpenseCreditSettlement(expense);
+      }
+    }
+
     if (date) expense.date = new Date(date);
     if (amount !== undefined) {
       expense.amount = Number(amount);
@@ -541,36 +611,10 @@ export const updateExpense = async (req, res) => {
     if (paymentMode) {
       expense.paymentMode = paymentMode;
       if (/credit/i.test(paymentMode)) {
-        expense.status = 'PENDING';
+        const hasFullCreditPay = Array.isArray(expense.creditPayments) && expense.creditPayments.length > 0 && getExpenseCreditPaidAndDue(expense).due === 0;
+        expense.status = hasFullCreditPay ? 'APPROVED' : 'PENDING';
       } else {
         expense.status = 'APPROVED';
-      }
-    }
-    if (expense.syncSource?.fabricationJobId && expense.syncSource?.fabricationItemId) {
-      try {
-        const job = await FabricationJob.findOne({ jobId: expense.syncSource.fabricationJobId });
-        if (job) {
-          const jobItem = job.purchasesAndExpenses.id(expense.syncSource.fabricationItemId);
-          if (jobItem) {
-            if (paymentMode) {
-              const wasCredit = /credit/i.test(jobItem.paymentMode || '');
-              const isNowCredit = /credit/i.test(paymentMode);
-              jobItem.paymentMode = paymentMode;
-              jobItem.isCreditPurchase = isNowCredit;
-              if (!isNowCredit || (!wasCredit && isNowCredit) || req.body.revertToCredit === true) {
-                await clearPurchaseSettlementPayments(jobItem, SupplierPayment);
-              }
-            }
-            if (amount !== undefined) jobItem.amount = Number(amount);
-            if (paidTo !== undefined) jobItem.vendorName = paidTo.trim();
-            if (/credit/i.test(jobItem.paymentMode || '') && Array.isArray(jobItem.payments) && jobItem.payments.length > 0) {
-              recalculatePurchaseCreditSettlement(jobItem);
-            }
-            await job.save();
-          }
-        }
-      } catch (err) {
-        console.warn('Sync back to FabricationJob error:', err);
       }
     }
     if (expense.salaryPaymentId) {
@@ -597,6 +641,9 @@ export const updateExpense = async (req, res) => {
     }
 
     await expense.save();
+    if (pendingSpCleanup.size > 0) {
+      await cleanupOrphanedSupplierPayments(pendingSpCleanup, SupplierPayment);
+    }
 
     return res.status(200).json({
       success: true,
@@ -642,6 +689,8 @@ export const deleteExpense = async (req, res) => {
       await deleteAdvanceRecoveryBySalaryId(expense.salaryPaymentId);
     }
 
+    let pendingSpCleanup = new Map();
+
     // Clean up linked FabricationJob purchase/expense or daily wage and recalculate job financials
     if (expense.syncSource?.fabricationJobId && expense.syncSource?.fabricationItemId) {
       const fabJob = await FabricationJob.findOne({ jobId: expense.syncSource.fabricationJobId });
@@ -650,13 +699,26 @@ export const deleteExpense = async (req, res) => {
           fabJob.dailyWages.pull(expense.syncSource.fabricationItemId);
           await deleteAdvanceRecoveryByWageId(expense.syncSource.fabricationItemId);
         } else {
+          const jobItem = fabJob.purchasesAndExpenses.id(expense.syncSource.fabricationItemId);
+          if (jobItem) {
+            pendingSpCleanup = collectSpAmountsFromPayments(
+              jobItem.payments,
+              jobItem.creditSettlement?.supplierPaymentId,
+              jobItem.creditSettlement?.settledAmount || jobItem.amount
+            );
+          }
           fabJob.purchasesAndExpenses.pull(expense.syncSource.fabricationItemId);
         }
         await fabJob.save();
       }
+    } else if (Array.isArray(expense.creditPayments) && expense.creditPayments.length > 0) {
+      pendingSpCleanup = collectSpAmountsFromPayments(expense.creditPayments);
     }
 
     await Expense.findByIdAndDelete(id);
+    if (pendingSpCleanup.size > 0) {
+      await cleanupOrphanedSupplierPayments(pendingSpCleanup, SupplierPayment);
+    }
 
     return res.status(200).json({
       success: true,
@@ -1693,7 +1755,7 @@ export const getDailyReport = async (req, res) => {
     const istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
     const { start: startOfDay, end: endOfDay } = getISTDayBounds(date || istToday, date || istToday);
 
-    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments] = await Promise.all([
+    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments, advanceChunks] = await Promise.all([
       Expense.find({ ...NON_REJECTED_EXPENSE_QUERY, date: { $gte: startOfDay, $lte: endOfDay } }).sort({ date: -1 }),
       Income.find({ ...ACTIVE_INCOME_QUERY, date: { $gte: startOfDay, $lte: endOfDay } }).sort({ date: -1 }),
       OpeningBalance.findOne().sort({ updatedAt: -1 }),
@@ -1708,8 +1770,11 @@ export const getDailyReport = async (req, res) => {
       }).lean(),
       FabricationJob.find({ 'wageCredits.0': { $exists: true } }, 'wageCredits').lean(),
       AdditionalIncome.find({ isDeleted: { $ne: true }, date: { $gte: startOfDay, $lte: endOfDay } }).sort({ date: -1 }).lean(),
-      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT', date: { $gte: startOfDay, $lte: endOfDay } }).lean()
+      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT', date: { $gte: startOfDay, $lte: endOfDay } }).lean(),
+      loadSupplierAdvanceChunks()
     ]);
+
+    const { totalAdvance: supplierAdvanceTotal } = sumSupplierAdvanceChunksInRange(advanceChunks, startOfDay, endOfDay);
 
     const incomeOpeningBalance = obRecord ? (obRecord.incomeAmount ?? obRecord.amount ?? 0) : 0;
     const baseExpenseOpeningBalance = obRecord ? (obRecord.expenseAmount ?? 0) : 0;
@@ -1735,7 +1800,7 @@ export const getDailyReport = async (req, res) => {
     const directCreditTotal = directCreditStats.unsettledDue;
     const vendorOpeningCreditTotal = 0;
     const totalVendorCredit = directCreditTotal + vendorOpeningCreditTotal + purchaseCreditExpenses;
-    const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid;
+    const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid + supplierAdvanceTotal;
     const rawSalaryTotal = expenses.filter(e => !isOwnerDrawing(e) && isSalary(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
     const dailyWageCreditTotal = (jobsWithCredits || []).reduce((sum, j) => {
       const dayCredits = (j.wageCredits || []).filter(wc => {
@@ -1779,6 +1844,7 @@ export const getDailyReport = async (req, res) => {
         grossPurchaseTotal: expensePurchaseTotal,
         purchaseCreditTotal: purchaseCreditExpenses,
         cashPurchaseTotal: purchaseTotal,
+        supplierAdvanceTotal,
         directCreditTotal,
         vendorOpeningCreditTotal,
         totalVendorCredit,
@@ -1809,7 +1875,7 @@ export const getMonthlyReport = async (req, res) => {
     const startOfMonth = new Date(targetYear, targetMonth - 1, 1);
     const endOfMonth = new Date(targetYear, targetMonth, 0, 23, 59, 59, 999);
 
-    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments] = await Promise.all([
+    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments, advanceChunks] = await Promise.all([
       Expense.find({ ...NON_REJECTED_EXPENSE_QUERY, date: { $gte: startOfMonth, $lte: endOfMonth } }).sort({ date: -1 }),
       Income.find({ ...ACTIVE_INCOME_QUERY, date: { $gte: startOfMonth, $lte: endOfMonth } }).sort({ date: -1 }),
       OpeningBalance.findOne().sort({ updatedAt: -1 }),
@@ -1824,8 +1890,11 @@ export const getMonthlyReport = async (req, res) => {
       }).lean(),
       FabricationJob.find({ 'wageCredits.0': { $exists: true } }, 'wageCredits').lean(),
       AdditionalIncome.find({ isDeleted: { $ne: true }, date: { $gte: startOfMonth, $lte: endOfMonth } }).sort({ date: -1 }).lean(),
-      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT', date: { $gte: startOfMonth, $lte: endOfMonth } }).lean()
+      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT', date: { $gte: startOfMonth, $lte: endOfMonth } }).lean(),
+      loadSupplierAdvanceChunks()
     ]);
+
+    const { totalAdvance: supplierAdvanceTotal } = sumSupplierAdvanceChunksInRange(advanceChunks, startOfMonth, endOfMonth);
 
     const incomeOpeningBalance = obRecord ? (obRecord.incomeAmount ?? obRecord.amount ?? 0) : 0;
     const baseExpenseOpeningBalance = obRecord ? (obRecord.expenseAmount ?? 0) : 0;
@@ -1851,7 +1920,7 @@ export const getMonthlyReport = async (req, res) => {
     const directCreditTotal = directCreditStats.unsettledDue;
     const vendorOpeningCreditTotal = 0;
     const totalVendorCredit = directCreditTotal + vendorOpeningCreditTotal + purchaseCreditExpenses;
-    const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid;
+    const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid + supplierAdvanceTotal;
     const rawSalaryTotal = expenses.filter(e => !isOwnerDrawing(e) && isSalary(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
     const monthlyWageCreditTotal = (jobsWithCredits || []).reduce((sum, j) => {
       const monthCredits = (j.wageCredits || []).filter(wc => {
@@ -1893,6 +1962,7 @@ export const getMonthlyReport = async (req, res) => {
         grossPurchaseTotal: expensePurchaseTotal,
         purchaseCreditTotal: purchaseCreditExpenses,
         cashPurchaseTotal: purchaseTotal,
+        supplierAdvanceTotal,
         directCreditTotal,
         vendorOpeningCreditTotal,
         totalVendorCredit,
@@ -1919,13 +1989,14 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
     const { year } = req.query;
     const filterYear = year && year !== 'all' ? parseInt(year, 10) : null;
 
-    const [expenses, incomes, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments] = await Promise.all([
+    const [expenses, incomes, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments, advanceChunks] = await Promise.all([
       Expense.find(NON_REJECTED_EXPENSE_QUERY).lean(),
       Income.find(ACTIVE_INCOME_QUERY).lean(),
       SupplierCredit.find({}).lean(),
       FabricationJob.find({ 'wageCredits.0': { $exists: true } }, 'wageCredits').lean(),
       AdditionalIncome.find({ isDeleted: { $ne: true } }).lean(),
-      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT' }).lean()
+      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT' }).lean(),
+      loadSupplierAdvanceChunks()
     ]);
 
     const monthNames = [
@@ -1980,6 +2051,7 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
           incomeTotal: 0,
           grossPurchases: 0,
           supplierCredits: 0,
+          supplierAdvances: 0,
           netPurchases: 0,
           siteExpenses: 0,
           generalExpenses: 0,
@@ -2086,6 +2158,18 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
       if (key) {
         const m = initMonth(key);
         m.advanceRepayments = (m.advanceRepayments || 0) + (Number(adv.amount) || 0);
+      }
+    });
+
+    // 3D. Unallocated Supplier Advances (deducted immediately from month P&L; shrinks 1:1 as bills are settled from advance)
+    (advanceChunks || []).forEach(ch => {
+      const rem = Number(ch.remaining || 0);
+      if (rem <= 0) return;
+      const key = getMonthKey(ch.date);
+      if (key) {
+        const m = initMonth(key);
+        m.supplierAdvances = (m.supplierAdvances || 0) + rem;
+        m.grossPurchases += rem;
       }
     });
 
@@ -2309,21 +2393,31 @@ const computeTotalReportData = async (includeAux = false) => {
 
   // 4. Supplier Credit (Accounts Payable — shared authoritative formula with getVendors)
   const standaloneCreditExpenses = expenses.filter(isStandaloneCreditExpense);
-  const { enrichedVendors, totalSupplierCreditPayable: supplierCreditTotal } = aggregateVendorCreditBalances({
+  const { enrichedVendors, totalSupplierCreditPayable: supplierCreditTotal, totalSupplierAdvance } = aggregateVendorCreditBalances({
     vendors,
     jobs,
     payments: supplierPayments,
     credits: supplierCredits,
     standaloneCreditExpenses
   });
+  const advancePools = getVendorAdvancePools({
+    vendors,
+    payments: supplierPayments,
+    jobs,
+    supplierCredits,
+    expenses: standaloneCreditExpenses
+  });
+  const cashSupplierAdvance = Object.values(advancePools).reduce((sum, pool) => (
+    sum + (pool.chunks || []).reduce((s, ch) => (isCashMode(ch.sp?.paymentMode) ? s + Number(ch.remaining || 0) : s), 0)
+  ), 0);
 
-  // 5. Operating Outflows & Profits (Only unpaid credit remainder excluded; paid portions count immediately)
+  // 5. Operating Outflows & Profits (Unpaid credit remainder excluded; paid portions & unallocated supplier advances count immediately)
   const purchaseCreditTotal = purchaseExpenses.reduce((sum, e) => sum + getUnsettledPurchaseCreditAmount(e), 0);
   const directCreditStats = getSupplierCreditSettledOutflow(supplierCredits);
   const directCreditTotal = directCreditStats.unsettledDue;
   const vendorOpeningCreditTotal = 0;
   const totalVendorCredit = directCreditTotal + purchaseCreditTotal;
-  const totalPurchases = Math.max(0, purchaseTotal - purchaseCreditTotal) + directCreditStats.totalPaid;
+  const totalPurchases = Math.max(0, purchaseTotal - purchaseCreditTotal) + directCreditStats.totalPaid + totalSupplierAdvance;
   const totalWageCreditAll = (jobs || []).reduce((sum, j) => sum + (j.wageCredits || []).reduce((s, c) => s + (Number(c.amount) || 0), 0), 0);
   let employeeAdvanceGivenTotal = 0;
   let employeeAdvanceRecoveredTotal = 0;
@@ -2385,7 +2479,8 @@ const computeTotalReportData = async (includeAux = false) => {
   );
   const cashPurchases =
     purchaseExpenses.reduce((sum, e) => sum + getCashPurchaseOutflow(e), 0) +
-    directCreditStats.cashPaid;
+    directCreditStats.cashPaid +
+    cashSupplierAdvance;
   const cashGeneralExpenses = generalExpenses
     .reduce((sum, e) => sum + getCashPurchaseOutflow(e), 0);
   const cashSalaries =
@@ -2419,6 +2514,7 @@ const computeTotalReportData = async (includeAux = false) => {
       grossPurchaseTotal: purchaseTotal,
       purchaseCreditTotal,
       cashPurchaseTotal: totalPurchases,
+      supplierAdvanceTotal: totalSupplierAdvance,
       directCreditTotal,
       vendorOpeningCreditTotal,
       totalVendorCredit,
@@ -2457,7 +2553,7 @@ const computeTotalReportData = async (includeAux = false) => {
     salaryPayments,
     vendors: enrichedVendors,
     supplierCredits,
-    ...(includeAux ? { _aux: { supplierPayments, jobs, supplierCredits, expenses } } : {})
+    ...(includeAux ? { _aux: { vendors, supplierPayments, jobs, supplierCredits, expenses } } : {})
   };
 };
 
@@ -4435,7 +4531,7 @@ export const getVendorPurchases = async (req, res) => {
 export const getPartnerShareSummary = async (req, res) => {
   try {
     // 1. Fetch all fabrication job orders, drawings, expenses, incomes, and salaries
-    const [jobs, drawingExpenses, allExpenses, allIncomes, salaryPayments, allSupplierCredits, allVendors, additionalIncomes] = await Promise.all([
+    const [jobs, drawingExpenses, allExpenses, allIncomes, salaryPayments, allSupplierCredits, allVendors, allSupplierPayments, additionalIncomes] = await Promise.all([
       FabricationJob.find({ jobId: { $ne: 'FAB-GLOBAL-CONFIG' } }).sort({ createdAt: -1 }),
       Expense.find({
         $or: [
@@ -4448,6 +4544,7 @@ export const getPartnerShareSummary = async (req, res) => {
       SalaryPayment.find({ status: { $nin: ['REJECTED', 'PENDING', 'rejected', 'pending'] } }).lean(),
       SupplierCredit.find({}).lean(),
       Vendor.find({ isActive: true }).lean(),
+      SupplierPayment.find({}).lean(),
       AdditionalIncome.find({ isDeleted: { $ne: true } }).lean()
     ]);
 
@@ -4508,11 +4605,18 @@ export const getPartnerShareSummary = async (req, res) => {
       .filter(e => !isOwnerDrawing(e) && isPur(e))
       .reduce((sum, e) => sum + getUnsettledPurchaseCreditAmount(e), 0);
     const directCreditStats = getSupplierCreditSettledOutflow(allSupplierCredits || []);
+    const { totalSupplierAdvance: supplierAdvanceTotal } = aggregateVendorCreditBalances({
+      vendors: allVendors,
+      jobs,
+      payments: allSupplierPayments,
+      credits: allSupplierCredits,
+      standaloneCreditExpenses: allExpenses.filter(isStandaloneCreditExpense)
+    });
     const directCreditTotal = directCreditStats.unsettledDue;
     const vendorOpeningCreditTotal = 0;
     const totalVendorCredit = directCreditTotal + purchaseCreditExpenses;
     const expensePurchaseTotal = allExpenses.filter(e => !isOwnerDrawing(e) && isPur(e)).reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
-    const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid;
+    const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid + supplierAdvanceTotal;
     const generalExpenseTotal = allExpenses.filter(e => !isOwnerDrawing(e) && !isPur(e) && !isSal(e)).reduce((sum, e) => sum + getExpenseCreditPaidAndDue(e).paid, 0);
     
     const salaryPaymentsTotal = salaryPayments.reduce((sum, p) => {
@@ -4576,6 +4680,7 @@ export const getPartnerShareSummary = async (req, res) => {
         totalAmountReceived: effectiveTotalReceived,
         totalOperatingCosts,
         purchaseTotal,
+        supplierAdvanceTotal,
         cashPurchaseTotal: expensePurchaseTotal,
         directCreditTotal,
         vendorOpeningCreditTotal,
@@ -5457,47 +5562,6 @@ export const recordSupplierCredit = async (req, res) => {
   }
 };
 
-const cleanupOrphanedSupplierPayments = async (removedAmountBySpId = new Map()) => {
-  for (const [spId, removedAmt] of removedAmountBySpId.entries()) {
-    if (!spId) continue;
-    const sp = await SupplierPayment.findById(spId).lean();
-    if (!sp || sp.paymentType === 'ADVANCE') continue;
-    if (Number(removedAmt || 0) + 0.01 < Number(sp.amount || 0)) continue;
-
-    const [usedInOb, usedInJob, usedInCredit, usedInExp] = await Promise.all([
-      Vendor.exists({ 'openingBalancePayments.supplierPaymentId': sp._id }),
-      FabricationJob.exists({
-        $or: [
-          { 'purchasesAndExpenses.payments.supplierPaymentId': sp._id },
-          { 'purchasesAndExpenses.creditSettlement.supplierPaymentId': sp._id }
-        ]
-      }),
-      SupplierCredit.exists({
-        $or: [{ supplierPaymentId: sp._id }, { 'payments.supplierPaymentId': sp._id }]
-      }),
-      Expense.exists({ 'creditPayments.supplierPaymentId': sp._id })
-    ]);
-
-    if (!usedInOb && !usedInJob && !usedInCredit && !usedInExp) {
-      await SupplierPayment.findByIdAndDelete(sp._id);
-    }
-  }
-};
-
-const collectRemovedSpAmounts = (paymentsList = [], fallbackSpId = null, fallbackAmt = 0) => {
-  const map = new Map();
-  if (Array.isArray(paymentsList) && paymentsList.length > 0) {
-    for (const p of paymentsList) {
-      if (!p?.supplierPaymentId) continue;
-      const key = String(p.supplierPaymentId);
-      map.set(key, (map.get(key) || 0) + (Number(p.amount) || 0));
-    }
-  } else if (fallbackSpId) {
-    map.set(String(fallbackSpId), Number(fallbackAmt) || 0);
-  }
-  return map;
-};
-
 const buildAdvanceSettlementEntries = async ({
   vendor,
   amount,
@@ -5566,9 +5630,9 @@ export const deleteSupplierCredit = async (req, res) => {
     if (!credit) {
       return res.status(404).json({ success: false, message: 'Credit record not found.' });
     }
-    const removedMap = collectRemovedSpAmounts(credit.payments, credit.supplierPaymentId, credit.settledAmount || credit.amount);
+    const removedMap = collectSpAmountsFromPayments(credit.payments, credit.supplierPaymentId, credit.settledAmount || credit.amount);
     await SupplierCredit.findByIdAndDelete(credit._id);
-    await cleanupOrphanedSupplierPayments(removedMap);
+    await cleanupOrphanedSupplierPayments(removedMap, SupplierPayment);
     return res.status(200).json({
       success: true,
       message: 'Credit record deleted successfully.'
@@ -5933,10 +5997,10 @@ export const revertSettledSupplierCredit = async (req, res) => {
       String(itemId || '') === `init_${vendor._id}`;
 
     if (isOpeningTarget) {
-      const removedMap = collectRemovedSpAmounts(vendor.openingBalancePayments);
+      const removedMap = collectSpAmountsFromPayments(vendor.openingBalancePayments);
       vendor.openingBalancePayments = [];
       await vendor.save();
-      await cleanupOrphanedSupplierPayments(removedMap);
+      await cleanupOrphanedSupplierPayments(removedMap, SupplierPayment);
 
       return res.status(200).json({
         success: true,
@@ -5947,11 +6011,11 @@ export const revertSettledSupplierCredit = async (req, res) => {
       const credit = await SupplierCredit.findById(creditId);
       if (!credit) return res.status(404).json({ success: false, message: 'Supplier credit not found' });
 
-      const removedMap = collectRemovedSpAmounts(credit.payments, credit.supplierPaymentId, credit.settledAmount || credit.amount);
+      const removedMap = collectSpAmountsFromPayments(credit.payments, credit.supplierPaymentId, credit.settledAmount || credit.amount);
       credit.payments = [];
       recalculateSupplierCreditSettlement(credit);
       await credit.save();
-      await cleanupOrphanedSupplierPayments(removedMap);
+      await cleanupOrphanedSupplierPayments(removedMap, SupplierPayment);
 
       return res.status(200).json({
         success: true,
@@ -5963,12 +6027,12 @@ export const revertSettledSupplierCredit = async (req, res) => {
       const expense = await Expense.findById(targetExpId);
       if (!expense) return res.status(404).json({ success: false, message: 'Purchase expense bill not found' });
 
-      const removedMap = collectRemovedSpAmounts(expense.creditPayments);
+      const removedMap = collectSpAmountsFromPayments(expense.creditPayments);
       expense.creditPayments = [];
       expense.paymentMode = 'Credit/Pay Later';
       recalculateStandaloneExpenseCreditSettlement(expense);
       await expense.save();
-      await cleanupOrphanedSupplierPayments(removedMap);
+      await cleanupOrphanedSupplierPayments(removedMap, SupplierPayment);
 
       return res.status(200).json({
         success: true,
@@ -5988,18 +6052,12 @@ export const revertSettledSupplierCredit = async (req, res) => {
       const item = job.purchasesAndExpenses.id(itemId);
       if (!item) return res.status(404).json({ success: false, message: 'Purchase item not found in job' });
 
-      const removedMap = collectRemovedSpAmounts(
-        item.payments,
-        item.creditSettlement?.supplierPaymentId,
-        item.creditSettlement?.settledAmount || item.amount
-      );
-      item.payments = [];
-      item.creditSettlement = undefined;
+      const removedMap = await clearPurchaseSettlementPayments(item, SupplierPayment, { deferCleanup: true });
       item.paymentMode = 'Credit/Pay Later';
       item.isCreditPurchase = true;
 
       await job.save();
-      await cleanupOrphanedSupplierPayments(removedMap);
+      await cleanupOrphanedSupplierPayments(removedMap, SupplierPayment);
       try {
         await syncPurchaseOrExpense(job, item);
       } catch (syncErr) {

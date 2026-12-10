@@ -78,6 +78,7 @@ const MonthlyPnLPage = () => {
       salesTotal: m.salesTotal !== undefined ? m.salesTotal : (m.incomeTotal || 0),
       cashCollectedTotal: m.cashCollectedTotal || 0,
       netPurchases: m.netPurchases || 0,
+      supplierAdvances: m.supplierAdvances || 0,
       grossSalaries: m.salaries || 0,
       wageCredits: m.wageCredits || 0,
       advanceRepayments: m.advanceRepayments || 0,
@@ -97,6 +98,7 @@ const MonthlyPnLPage = () => {
     { header: 'Total Sales (₹)', key: 'salesTotal', width: 18 },
     { header: 'Cash Collected (₹)', key: 'cashCollectedTotal', width: 18 },
     { header: 'Net Purchases (₹)', key: 'netPurchases', width: 18 },
+    { header: 'Supplier Advances (₹)', key: 'supplierAdvances', width: 20 },
     { header: 'Gross Salaries (₹)', key: 'grossSalaries', width: 18 },
     { header: 'Wage Credits Deducted (₹)', key: 'wageCredits', width: 24 },
     { header: 'Advance Repaid (₹)', key: 'advanceRepayments', width: 18 },
@@ -359,6 +361,11 @@ const MonthlyPnLPage = () => {
                         </span>
                         <div className="text-[10px] text-slate-400 mt-0.5">
                           Site Cost: {formatCurrency(item.totalSiteDirectCosts)}
+                          {Number(item.supplierAdvances || 0) > 0 && (
+                            <span className="text-sky-600 dark:text-sky-400 font-semibold">
+                              {' '}• Adv: {formatCurrency(item.supplierAdvances)}
+                            </span>
+                          )}
                         </div>
                       </td>
 

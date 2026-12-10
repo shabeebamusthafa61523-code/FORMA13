@@ -100,7 +100,123 @@ export const exportTablePdf = ({
 };
 
 /**
- * Prints a clean standalone A4 report (without navigation/sidebars) via hidden iframe.
+ * Opens an offscreen full-width iframe to print standalone HTML cleanly (never width:0,
+ * which causes Chromium to wrap text vertically into many narrow pages).
+ */
+export const printHtmlDocument = (html, { width = 1120, height = 800, onBeforePrint = null } = {}) => {
+  const iframe = document.createElement('iframe');
+  iframe.style.position = 'fixed';
+  iframe.style.left = '-9999px';
+  iframe.style.top = '0';
+  iframe.style.width = `${width}px`;
+  iframe.style.height = `${height}px`;
+  iframe.style.opacity = '0';
+  iframe.style.pointerEvents = 'none';
+  iframe.style.border = '0';
+  document.body.appendChild(iframe);
+
+  const cleanup = () => {
+    setTimeout(() => {
+      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+    }, 1000);
+  };
+
+  let printed = false;
+  const triggerPrint = () => {
+    if (printed) return;
+    printed = true;
+    try {
+      const win = iframe.contentWindow;
+      const doc = iframe.contentDocument || win.document;
+      if (typeof onBeforePrint === 'function') {
+        onBeforePrint(doc, win);
+      }
+      win.focus();
+      win.onafterprint = cleanup;
+      win.print();
+    } catch {
+      cleanup();
+    }
+  };
+
+  iframe.onload = () => setTimeout(triggerPrint, 80);
+
+  const doc = iframe.contentDocument || iframe.contentWindow.document;
+  doc.open();
+  doc.write(html);
+  doc.close();
+  setTimeout(triggerPrint, 220);
+};
+
+/**
+ * Prints a single React DOM element (e.g., Quotation / Receipt / Invoice modal) inside a clean
+ * isolated iframe without background page elements or visibility:hidden blank sheets.
+ */
+export const printElementInIframe = (
+  element,
+  { title = 'Document', margin = '6mm', fitOnePage = true } = {}
+) => {
+  if (!element) {
+    window.print();
+    return;
+  }
+
+  const headStyles = Array.from(document.head.querySelectorAll('style, link[rel="stylesheet"]'))
+    .map((node) => node.outerHTML)
+    .join('\n');
+
+  const clone = element.cloneNode(true);
+  clone.querySelectorAll('style, .print\\:hidden, .no-print').forEach((el) => el.remove());
+  clone.style.boxShadow = 'none';
+  clone.style.border = 'none';
+  clone.style.borderRadius = '0';
+  clone.style.margin = '0 auto';
+  clone.style.width = '100%';
+  clone.style.maxWidth = '800px';
+
+  const html = `<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<base href="${escHtml(window.location.origin)}/" />
+<title>${escHtml(title)}</title>
+${headStyles}
+<style>
+  @page { size: A4 portrait; margin: ${escHtml(margin)}; }
+  html, body {
+    margin: 0 !important;
+    padding: 0 !important;
+    height: auto !important;
+    min-height: 0 !important;
+    width: 100% !important;
+    overflow: visible !important;
+    background: #ffffff !important;
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+</style>
+</head>
+<body>${clone.outerHTML}</body>
+</html>`;
+
+  printHtmlDocument(html, {
+    width: 900,
+    height: 1120,
+    onBeforePrint: (doc) => {
+      if (!fitOnePage) return;
+      const target = doc.body.firstElementChild;
+      if (!target) return;
+      const measuredHeight = Math.max(target.scrollHeight || 0, doc.body.scrollHeight || 0);
+      if (measuredHeight > 1030) {
+        const zoom = Math.max(0.45, Math.min(1, 1020 / measuredHeight));
+        target.style.zoom = String(Number(zoom.toFixed(3)));
+      }
+    }
+  });
+};
+
+/**
+ * Prints a clean standalone A4 report (without navigation/sidebars) via full-width offscreen iframe.
  */
 export const printTableReport = ({
   title,
@@ -136,20 +252,22 @@ export const printTableReport = ({
 <meta charset="UTF-8" />
 <title>${escHtml(title)}</title>
 <style>
-  @page { size: A4 ${columns.length >= 7 ? 'landscape' : 'portrait'}; margin: 12mm; }
+  @page { size: A4 ${columns.length >= 7 ? 'landscape' : 'portrait'}; margin: 8mm; }
   * { box-sizing: border-box; }
-  body { font-family: 'Segoe UI', Arial, sans-serif; color: #0f172a; margin: 0; font-size: 11px; }
-  .header { background: ${escHtml(accentHex)}; color: #fff; padding: 14px 18px; border-radius: 8px; margin-bottom: 12px; display: flex; justify-content: space-between; align-items: center; }
-  .header h1 { margin: 0; font-size: 16px; }
-  .header p { margin: 3px 0 0; font-size: 10px; opacity: 0.85; }
-  .meta { font-size: 10px; text-align: right; opacity: 0.9; }
-  .kpi-row { display: grid; grid-template-columns: repeat(${Math.min(4, Math.max(1, summaryItems.length))}, 1fr); gap: 8px; margin-bottom: 12px; }
-  .kpi { border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; background: #f8fafc; }
-  .kpi-lbl { font-size: 9px; text-transform: uppercase; color: #64748b; font-weight: 700; }
-  .kpi-val { font-size: 13px; font-weight: 800; margin-top: 2px; color: #0f172a; }
-  table { width: 100%; border-collapse: collapse; font-size: 10px; }
-  th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; }
-  th { background: #e2e8f0; color: #1e293b; font-weight: 700; text-transform: uppercase; font-size: 9px; }
+  body { font-family: 'Segoe UI', Arial, sans-serif; color: #0f172a; margin: 0; font-size: 9.5px; line-height: 1.25; }
+  .header { background: ${escHtml(accentHex)}; color: #fff; padding: 10px 14px; border-radius: 7px; margin-bottom: 8px; display: flex; justify-content: space-between; align-items: center; }
+  .header h1 { margin: 0; font-size: 14px; }
+  .header p { margin: 2px 0 0; font-size: 9px; opacity: 0.85; }
+  .meta { font-size: 9px; text-align: right; opacity: 0.9; white-space: nowrap; }
+  .kpi-row { display: grid; grid-template-columns: repeat(${Math.min(4, Math.max(1, summaryItems.length))}, 1fr); gap: 6px; margin-bottom: 8px; }
+  .kpi { border: 1px solid #cbd5e1; border-radius: 6px; padding: 5px 8px; background: #f8fafc; }
+  .kpi-lbl { font-size: 8px; text-transform: uppercase; color: #64748b; font-weight: 700; }
+  .kpi-val { font-size: 11px; font-weight: 800; margin-top: 1px; color: #0f172a; }
+  table { width: 100%; border-collapse: collapse; font-size: 9px; table-layout: auto; }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
+  th, td { border: 1px solid #cbd5e1; padding: 4px 6px; text-align: left; vertical-align: top; }
+  th { background: #e2e8f0; color: #1e293b; font-weight: 700; text-transform: uppercase; font-size: 8px; white-space: nowrap; }
   tbody tr:nth-child(even) { background: #f8fafc; }
   tfoot td { background: #f1f5f9; font-weight: 800; border-top: 2px solid #94a3b8; }
   .num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
@@ -173,34 +291,5 @@ export const printTableReport = ({
 </body>
 </html>`;
 
-  const iframe = document.createElement('iframe');
-  iframe.style.position = 'fixed';
-  iframe.style.right = '0';
-  iframe.style.bottom = '0';
-  iframe.style.width = '0';
-  iframe.style.height = '0';
-  iframe.style.border = '0';
-  document.body.appendChild(iframe);
-
-  const cleanup = () => {
-    setTimeout(() => {
-      if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
-    }, 1000);
-  };
-
-  iframe.onload = () => {
-    try {
-      const win = iframe.contentWindow;
-      win.focus();
-      win.onafterprint = cleanup;
-      win.print();
-    } catch {
-      cleanup();
-    }
-  };
-
-  const doc = iframe.contentDocument || iframe.contentWindow.document;
-  doc.open();
-  doc.write(html);
-  doc.close();
+  printHtmlDocument(html);
 };

@@ -6,6 +6,7 @@ import {
   deletePurchaseOrExpense,
   recalculatePurchaseCreditSettlement,
   clearPurchaseSettlementPayments,
+  cleanupOrphanedSupplierPayments,
   syncWageToSalaryAndExpense,
   deleteWageFromSalaryAndExpense,
   deleteEntireJobFinancials,
@@ -1316,6 +1317,7 @@ export const updatePurchaseExpense = async (req, res) => {
     if (quantity !== undefined) entry.quantity = Number(quantity);
     if (unit !== undefined) entry.unit = unit;
     if (rate !== undefined) entry.rate = Number(rate);
+    let pendingSpCleanup = new Map();
     if (paymentMode !== undefined) {
       const prevPaymentMode = entry.paymentMode || '';
       const wasCredit = /credit/i.test(prevPaymentMode);
@@ -1325,12 +1327,12 @@ export const updatePurchaseExpense = async (req, res) => {
       if (isNowCredit) {
         entry.isCreditPurchase = true;
         if (!wasCredit || req.body.revertToCredit === true) {
-          // Transitioning from settled/non-credit mode back to Credit/Pay Later: clear payments & SupplierPayment logs
-          await clearPurchaseSettlementPayments(entry, SupplierPayment);
+          // Transitioning from settled/non-credit mode back to Credit/Pay Later: clear payments & queue safe cleanup
+          pendingSpCleanup = await clearPurchaseSettlementPayments(entry, SupplierPayment, { deferCleanup: true });
         }
       } else {
         entry.isCreditPurchase = false;
-        await clearPurchaseSettlementPayments(entry, SupplierPayment);
+        pendingSpCleanup = await clearPurchaseSettlementPayments(entry, SupplierPayment, { deferCleanup: true });
       }
     }
     if (receiptUrl !== undefined) entry.receiptUrl = receiptUrl;
@@ -1362,6 +1364,9 @@ export const updatePurchaseExpense = async (req, res) => {
     }
 
     await job.save();
+    if (pendingSpCleanup.size > 0) {
+      await cleanupOrphanedSupplierPayments(pendingSpCleanup, SupplierPayment);
+    }
     try {
       const updatedItem = job.purchasesAndExpenses.id(expenseId);
       await syncPurchaseOrExpense(job, updatedItem);
@@ -1385,16 +1390,20 @@ export const deletePurchaseExpense = async (req, res) => {
     if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
 
     const entryToDelete = job.purchasesAndExpenses.id(expenseId);
+    let pendingSpCleanup = new Map();
     if (entryToDelete) {
-      try {
-        await clearPurchaseSettlementPayments(entryToDelete, SupplierPayment);
-      } catch (delErr) {
-        console.error('[deletePurchaseExpense] Error deleting supplier payments:', delErr);
-      }
+      pendingSpCleanup = await clearPurchaseSettlementPayments(entryToDelete, SupplierPayment, { deferCleanup: true });
     }
 
     job.purchasesAndExpenses.pull(expenseId);
     await job.save();
+    if (pendingSpCleanup.size > 0) {
+      try {
+        await cleanupOrphanedSupplierPayments(pendingSpCleanup, SupplierPayment);
+      } catch (delErr) {
+        console.error('[deletePurchaseExpense] Error deleting supplier payments:', delErr);
+      }
+    }
     try { await deletePurchaseOrExpense(expenseId); } catch (e) { console.error("Sync error:", e); }
 
     return res.status(200).json({

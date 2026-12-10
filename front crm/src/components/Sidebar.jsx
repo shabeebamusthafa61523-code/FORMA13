@@ -150,7 +150,7 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
     <>
       {/* 1. Desktop Sidebar */}
       <aside
-        className={`fixed top-0 bottom-0 left-0 z-40 hidden lg:flex flex-col bg-white border-r border-slate-200 transition-all duration-200 ${
+        className={`fixed top-0 bottom-0 left-0 z-40 hidden lg:flex print:hidden flex-col bg-white border-r border-slate-200 transition-all duration-200 ${
           isCollapsed ? 'w-20' : 'w-64'
         }`}
       >
@@ -485,7 +485,7 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
 
       {/* 3. Mobile Sidebar Drawer */}
       <aside
-        className={`fixed top-0 bottom-0 left-0 z-50 w-72 bg-white border-r border-slate-200 flex flex-col transition-transform duration-200 lg:hidden ${
+        className={`fixed top-0 bottom-0 left-0 z-50 w-72 bg-white border-r border-slate-200 flex print:hidden flex-col transition-transform duration-200 lg:hidden ${
           isMobileOpen ? 'translate-x-0' : '-translate-x-full'
         }`}
       >

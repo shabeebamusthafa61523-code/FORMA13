@@ -314,10 +314,11 @@ const SuppliersPage = () => {
   // Open Record Payment / Advance Modal
   const handleOpenPaymentModal = (supplier, preferredType = null) => {
     setSupplierForPayment(supplier);
-    const grossDue = Number(supplier.grossCreditBalance ?? Math.max(0, Number(supplier.creditBalance || 0)));
+    const netDue = Math.max(0, Number(supplier.creditBalance || 0));
+    const grossDue = Number(supplier.grossCreditBalance ?? netDue);
     const resolvedType = preferredType || (grossDue > 0 ? 'SETTLEMENT' : 'ADVANCE');
     setPaymentForm({
-      amount: resolvedType === 'SETTLEMENT' && grossDue > 0 ? String(grossDue) : '',
+      amount: resolvedType === 'SETTLEMENT' && netDue > 0 ? String(netDue) : '',
       paymentMode: 'Bank Transfer',
       paymentType: resolvedType,
       date: new Date().toISOString().split('T')[0],
@@ -697,10 +698,12 @@ const SuppliersPage = () => {
       }
 
       // Credit Status Filter
-      if (creditFilter === 'WITH_DUES' && Number(sup.creditBalance || 0) <= 0) return false;
+      const grossDue = Number(sup.grossCreditBalance ?? Math.max(0, Number(sup.creditBalance || 0)));
+      const availAdv = Number(sup.availableAdvance || 0);
+      if (creditFilter === 'WITH_DUES' && !(grossDue > 0 || Number(sup.creditBalance || 0) > 0)) return false;
       if (creditFilter === 'LIMIT_EXCEEDED' && sup.creditStatus !== 'LIMIT_EXCEEDED') return false;
-      if (creditFilter === 'ADVANCE' && !(Number(sup.availableAdvance || 0) > 0 || sup.creditStatus === 'ADVANCE')) return false;
-      if (creditFilter === 'SETTLED' && (Number(sup.creditBalance || 0) !== 0 || Number(sup.availableAdvance || 0) > 0)) return false;
+      if (creditFilter === 'ADVANCE' && !(availAdv > 0 || sup.creditStatus === 'ADVANCE')) return false;
+      if (creditFilter === 'SETTLED' && (grossDue > 0 || availAdv > 0 || Number(sup.creditBalance || 0) !== 0)) return false;
 
       return true;
     });
@@ -863,17 +866,52 @@ const SuppliersPage = () => {
     { header: 'Notes', key: 'notes', width: 25 }
   ];
 
+  const mainSupplierExcelData = useMemo(() => {
+    return filteredSuppliers.map(s => ({
+      'Supplier Name': s.name || '',
+      'Pending Credit Bills (₹)': Number(s.grossCreditBalance ?? Math.max(0, Number(s.creditBalance || 0))),
+      'Available Advance (₹)': Number(s.availableAdvance || 0),
+      'Net Credit Balance (₹)': Number(s.creditBalance || 0),
+      'Credit Status': s.creditStatus || 'SETTLED',
+      'Credit Limit (₹)': Number(s.creditLimit || 0),
+      'Opening Balance (₹)': Number(s.openingBalance || 0),
+      'Total Orders': Number(s.purchaseCount || 0),
+      'Total Spent (₹)': Number(s.totalPurchasesAmount || 0),
+      'Total Paid (₹)': Number(s.totalPaidAmount || 0),
+      'Phone': s.phone || '',
+      'Address': s.address || '',
+      'Notes': s.notes || ''
+    }));
+  }, [filteredSuppliers]);
+
   const drawerPurchaseExcelData = useMemo(() => {
     return filteredDrawerPurchases.map(p => ({
-      ...p,
-      formattedDate: p.date ? new Date(p.date).toLocaleDateString('en-IN') : '—'
+      'Date': p.date ? new Date(p.date).toLocaleDateString('en-IN') : '—',
+      'Job ID': p.jobId || '—',
+      'Client Name': p.clientName || '—',
+      'Category / Material': p.category || '',
+      'Description / Item': p.itemDescription || '',
+      'Bill #': p.billNumber || '',
+      'Qty': Number(p.quantity || 0),
+      'Unit': p.unit || '',
+      'Rate (₹)': Number(p.rate || 0),
+      'Amount (₹)': Number(p.amount || 0),
+      'Payment Mode': p.paymentMode || '',
+      'Notes': p.notes || ''
     }));
   }, [filteredDrawerPurchases]);
 
   const drawerLedgerExcelData = useMemo(() => {
     return filteredDrawerLedger.map(e => ({
-      ...e,
-      formattedDate: e.date ? new Date(e.date).toLocaleDateString('en-IN') : '—'
+      'Date': e.date ? new Date(e.date).toLocaleDateString('en-IN') : '—',
+      'Type': e.paymentType === 'ADVANCE' ? 'ADVANCE' : (e.type || ''),
+      'Description / Title': e.title || '',
+      'Ref / Bill #': e.refNo || '',
+      'Payment Mode': e.paymentMode || '',
+      'Debit / Paid (₹)': Number(e.debit || 0),
+      'Credit / Billed (₹)': Number(e.credit || 0),
+      'Running Balance (₹)': Number(e.runningBalance || 0),
+      'Notes': e.notes || ''
     }));
   }, [filteredDrawerLedger]);
 
@@ -913,10 +951,10 @@ const SuppliersPage = () => {
           </button>
 
           <ExcelExportButton
-            data={filteredSuppliers}
-            columns={excelColumns}
-            filename={`Suppliers_Ledger_${new Date().toISOString().split('T')[0]}`}
-            buttonText="Export Excel"
+            data={mainSupplierExcelData}
+            fileName={`Suppliers_Ledger_${new Date().toISOString().split('T')[0]}`}
+            sheetName="Suppliers"
+            title="Export Excel"
             className="px-2.5 py-1.5 text-xs font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs cursor-pointer flex items-center gap-1.5"
           />
 
@@ -1298,32 +1336,38 @@ const SuppliersPage = () => {
 
                       {/* Credit Balance Badge */}
                       <td className="py-2 px-3 whitespace-nowrap">
-                        <div className="flex flex-col items-start gap-0.5">
-                          {sup.creditStatus === 'LIMIT_EXCEEDED' ? (
-                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-300">
-                              <AlertTriangle size={11} className="text-rose-600" />
-                              <span>₹{balance.toLocaleString('en-IN')} Due</span>
+                        {(() => {
+                          const grossDue = Number(sup.grossCreditBalance ?? Math.max(0, balance));
+                          const availAdv = Number(sup.availableAdvance || 0);
+                          return (
+                            <div className="flex flex-col items-start gap-0.5">
+                              {sup.creditStatus === 'LIMIT_EXCEEDED' ? (
+                                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-300">
+                                  <AlertTriangle size={11} className="text-rose-600" />
+                                  <span>₹{balance.toLocaleString('en-IN')} Due</span>
+                                </div>
+                              ) : balance > 0 ? (
+                                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300">
+                                  <span>₹{balance.toLocaleString('en-IN')} Due</span>
+                                </div>
+                              ) : balance < 0 ? (
+                                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200">
+                                  <span>₹{Math.abs(balance).toLocaleString('en-IN')} Advance</span>
+                                </div>
+                              ) : (
+                                <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200">
+                                  <Check size={11} />
+                                  <span>Settled</span>
+                                </div>
+                              )}
+                              {availAdv > 0 && grossDue > 0 && (
+                                <span className="text-[10px] font-semibold text-sky-600 dark:text-sky-400">
+                                  Bills Due: ₹{grossDue.toLocaleString('en-IN')} • Adv: ₹{availAdv.toLocaleString('en-IN')}
+                                </span>
+                              )}
                             </div>
-                          ) : balance > 0 ? (
-                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300">
-                              <span>₹{balance.toLocaleString('en-IN')} Due</span>
-                            </div>
-                          ) : balance < 0 ? (
-                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200">
-                              <span>₹{Math.abs(balance).toLocaleString('en-IN')} Advance</span>
-                            </div>
-                          ) : (
-                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200">
-                              <Check size={11} />
-                              <span>Settled</span>
-                            </div>
-                          )}
-                          {Number(sup.availableAdvance || 0) > 0 && balance >= 0 && (
-                            <span className="text-[10px] font-semibold text-sky-600 dark:text-sky-400">
-                              Adv: ₹{Number(sup.availableAdvance).toLocaleString('en-IN')}
-                            </span>
-                          )}
-                        </div>
+                          );
+                        })()}
                       </td>
 
                       {/* Credit Limit & Terms */}
@@ -1514,11 +1558,11 @@ const SuppliersPage = () => {
               <button
                 type="button"
                 onClick={() => {
-                  const grossDue = Number(supplierForPayment.grossCreditBalance ?? Math.max(0, Number(supplierForPayment.creditBalance || 0)));
+                  const netDue = Math.max(0, Number(supplierForPayment.creditBalance || 0));
                   setPaymentForm(prev => ({
                     ...prev,
                     paymentType: 'SETTLEMENT',
-                    amount: !prev.amount && grossDue > 0 ? String(grossDue) : prev.amount
+                    amount: !prev.amount && netDue > 0 ? String(netDue) : prev.amount
                   }));
                 }}
                 className={`py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
@@ -1544,10 +1588,11 @@ const SuppliersPage = () => {
 
             {/* Current Balance & Advance Banner */}
             {(() => {
-              const grossDue = Number(supplierForPayment.grossCreditBalance ?? Math.max(0, Number(supplierForPayment.creditBalance || 0)));
+              const netDue = Math.max(0, Number(supplierForPayment.creditBalance || 0));
+              const grossDue = Number(supplierForPayment.grossCreditBalance ?? netDue);
               const availAdv = Number(supplierForPayment.availableAdvance || 0);
               return (
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 flex items-center justify-between gap-2">
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 flex items-center justify-between gap-2 flex-wrap">
                   <div className="flex items-center gap-4">
                     <div>
                       <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
@@ -1569,13 +1614,24 @@ const SuppliersPage = () => {
                     )}
                   </div>
                   {paymentForm.paymentType === 'SETTLEMENT' && grossDue > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setPaymentForm({ ...paymentForm, amount: String(grossDue) })}
-                      className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-200 cursor-pointer transition border border-emerald-300"
-                    >
-                      Pay Full Due
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      {netDue > 0 && netDue < grossDue && (
+                        <button
+                          type="button"
+                          onClick={() => setPaymentForm({ ...paymentForm, amount: String(netDue) })}
+                          className="px-2 py-1 text-[10.5px] font-bold rounded-lg bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 hover:bg-sky-200 cursor-pointer transition border border-sky-300"
+                        >
+                          Pay Net Due (₹{netDue.toLocaleString('en-IN')})
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setPaymentForm({ ...paymentForm, amount: String(grossDue) })}
+                        className="px-2.5 py-1 text-[10.5px] font-bold rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-200 cursor-pointer transition border border-emerald-300"
+                      >
+                        {netDue < grossDue ? 'Pay Gross Bills' : 'Pay Full Due'}
+                      </button>
+                    </div>
                   )}
                 </div>
               );
@@ -1583,6 +1639,7 @@ const SuppliersPage = () => {
 
             {(() => {
               const due = Number(supplierForPayment.grossCreditBalance ?? Math.max(0, Number(supplierForPayment.creditBalance || 0)));
+              const availAdv = Number(supplierForPayment.availableAdvance || 0);
               const entering = Number(paymentForm.amount || 0);
               if (paymentForm.paymentType === 'ADVANCE') {
                 return (
@@ -1600,6 +1657,16 @@ const SuppliersPage = () => {
                     <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
                     <span>
                       <strong>No pending credit due</strong> for {supplierForPayment.name}. Recording a payment will add to their available advance balance.
+                    </span>
+                  </div>
+                );
+              }
+              if (availAdv > 0 && entering <= due) {
+                return (
+                  <div className="p-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/80 text-[11px] text-sky-800 dark:text-sky-300 flex items-start gap-2">
+                    <DollarSign size={14} className="text-sky-600 shrink-0 mt-0.5" />
+                    <span>
+                      {supplierForPayment.name} has <strong>₹{availAdv.toLocaleString('en-IN')} Available Advance</strong>. If you want to settle those bills using that advance instead of paying new Cash/Bank, use <strong>Settle → Adjust from Available Advance</strong> inside the Credits tab.
                     </span>
                   </div>
                 );
@@ -1804,9 +1871,9 @@ const SuppliersPage = () => {
                 {drawerActiveTab === 'purchases' && filteredDrawerPurchases.length > 0 && (
                   <ExcelExportButton
                     data={drawerPurchaseExcelData}
-                    columns={purchaseExcelColumns}
-                    filename={`${activeSupplier.name}_Purchases_${new Date().toISOString().split('T')[0]}`}
-                    buttonText="Export Excel"
+                    fileName={`${activeSupplier.name}_Purchases_${new Date().toISOString().split('T')[0]}`}
+                    sheetName="Purchases"
+                    title="Export Excel"
                     className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white shadow-xs cursor-pointer flex items-center gap-1.5"
                   />
                 )}
@@ -1814,9 +1881,9 @@ const SuppliersPage = () => {
                 {drawerActiveTab === 'ledger' && filteredDrawerLedger.length > 0 && (
                   <ExcelExportButton
                     data={drawerLedgerExcelData}
-                    columns={ledgerExcelColumns}
-                    filename={`${activeSupplier.name}_Statement_Ledger_${new Date().toISOString().split('T')[0]}`}
-                    buttonText="Export Statement"
+                    fileName={`${activeSupplier.name}_Statement_Ledger_${new Date().toISOString().split('T')[0]}`}
+                    sheetName="Statement Ledger"
+                    title="Export Statement"
                     className="px-2.5 py-1 text-xs font-semibold rounded-lg bg-purple-600 hover:bg-purple-700 text-white shadow-xs cursor-pointer flex items-center gap-1.5"
                   />
                 )}

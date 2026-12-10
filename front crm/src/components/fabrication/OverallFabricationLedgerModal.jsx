@@ -25,6 +25,7 @@ import {
 import html2pdf from 'html2pdf.js';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
+import { printElementInIframe } from '../../utils/reportExport';
 
 // Number to Indian currency words
 export const convertNumberToWords = (num) => {
@@ -253,7 +254,7 @@ const OverallFabricationLedgerModal = ({
 
             {/* Print Button */}
             <button
-              onClick={() => window.print()}
+              onClick={() => printElementInIframe(documentRef.current, { title: `Project_Ledger_${job?.jobId || 'FAB'}`, margin: '6mm', fitOnePage: false })}
               className="flex items-center gap-1.5 px-3 py-2 text-slate-700 hover:bg-slate-100 rounded-xl text-xs font-bold transition-all cursor-pointer border border-slate-200"
               title="Print document"
             >

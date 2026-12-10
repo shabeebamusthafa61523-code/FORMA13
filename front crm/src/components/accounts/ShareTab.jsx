@@ -33,6 +33,7 @@ import {
 } from '../../services/accountsService';
 import ConfirmModal from '../ConfirmModal';
 import ExcelExportButton from '../ExcelExportButton';
+import { printHtmlDocument } from '../../utils/reportExport';
 
 const formatINR = (val) => {
   const num = Number(val) || 0;
@@ -1244,7 +1245,68 @@ const ShareTab = () => {
                 Close
               </button>
               <button
-                onClick={() => window.print()}
+                onClick={() => {
+                  const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+                  const rowsHtml = (data.drawings || []).length === 0
+                    ? '<tr><td colspan="6" style="text-align:center;color:#94a3b8;padding:10px;">No withdrawals recorded.</td></tr>'
+                    : (data.drawings || []).map(d => `
+                      <tr>
+                        <td>${esc(formatDateDetails(d.date).formatted)}</td>
+                        <td><strong>${esc(d.partner === 'Owner 1' ? partnerNames.owner1 : partnerNames.owner2)}</strong></td>
+                        <td style="font-family:monospace;color:#64748b">${esc(d.drawingId || '-')}</td>
+                        <td class="num" style="color:#e11d48;font-weight:700">- ${esc(formatINR(d.amount))}</td>
+                        <td>${esc(d.paymentMode)}</td>
+                        <td>${esc(d.reason)}</td>
+                      </tr>`).join('');
+                  const html = `<!DOCTYPE html><html><head><meta charset="UTF-8"/><title>Partner Share Statement</title>
+<style>
+  @page { size: A4 portrait; margin: 12mm; }
+  * { box-sizing: border-box; }
+  body { font-family: 'Segoe UI', Arial, sans-serif; color: #0f172a; margin: 0; font-size: 10.5px; }
+  .head { display:flex; justify-content:space-between; border-bottom:2px solid #cbd5e1; padding-bottom:10px; margin-bottom:12px; }
+  .head h1 { margin:0; font-size:16px; font-weight:800; }
+  .head p { margin:2px 0 0; font-size:9.5px; color:#64748b; }
+  .grid4 { display:grid; grid-template-columns:repeat(4,1fr); gap:8px; background:#f8fafc; border:1px solid #e2e8f0; border-radius:8px; padding:10px; margin-bottom:12px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; margin-bottom:14px; }
+  .card { border:1px solid #cbd5e1; border-radius:8px; padding:10px 12px; background:#f8fafc; }
+  .card h3 { margin:0 0 8px; padding-bottom:5px; border-bottom:1px solid #e2e8f0; font-size:12px; }
+  .row { display:flex; justify-content:space-between; margin:4px 0; font-size:10.5px; }
+  .tot { border-top:1px solid #cbd5e1; padding-top:6px; margin-top:6px; font-weight:800; font-size:12px; }
+  table { width:100%; border-collapse:collapse; font-size:9.5px; margin-top:6px; }
+  th, td { border:1px solid #cbd5e1; padding:5px 7px; text-align:left; }
+  th { background:#e2e8f0; text-transform:uppercase; font-size:8.5px; }
+  .num { text-align:right; white-space:nowrap; }
+  .sigs { display:grid; grid-template-columns:1fr 1fr; gap:32px; margin-top:28px; }
+  .sig { border-top:1px dashed #94a3b8; text-align:center; padding-top:6px; }
+</style></head><body>
+  <div class="head">
+    <div><h1>PARTNER PROFIT SHARE & WITHDRAWALS STATEMENT</h1><p>50/50 Net Profit Division & Itemized Owner Deductions • ${esc(new Date().toLocaleDateString('en-IN', { day: '2-digit', month: 'long', year: 'numeric' }))}</p></div>
+    <div style="text-align:right;font-size:9.5px;color:#475569"><strong>50 / 50 Equal Split</strong><div>Jobs: ${data.jobs?.length || 0} • Withdrawals: ${data.drawings?.length || 0}</div></div>
+  </div>
+  <div class="grid4">
+    <div><div style="font-size:8.5px;color:#64748b">TOTAL QUOTED</div><strong>${esc(formatINR(data.summary?.totalQuotationRevenue || 0))}</strong></div>
+    <div><div style="font-size:8.5px;color:#64748b">DIRECT COSTS</div><strong>${esc(formatINR(data.summary?.totalDirectCosts || 0))}</strong></div>
+    <div><div style="font-size:8.5px;color:#64748b">TOTAL RECEIVED</div><strong style="color:#059669">${esc(formatINR(totalAmountReceived))}</strong></div>
+    <div><div style="font-size:8.5px;color:#64748b">EACH PARTNER 50%</div><strong style="color:#4f46e5">${esc(formatINR(halfProfitShare))}</strong></div>
+  </div>
+  <div class="grid2">
+    <div class="card"><h3>${esc(partnerNames.owner1)} (50% Share)</h3>
+      <div class="row"><span>50% Net Profit Base:</span><span>${esc(formatINR(halfProfitShare))}</span></div>
+      <div class="row" style="color:#e11d48"><span>Total Deductions:</span><span>- ${esc(formatINR(totalOwner1Withdrawn))}</span></div>
+      <div class="row tot"><span>Remaining Share:</span><span style="color:${netOwner1Balance >= 0 ? '#059669' : '#e11d48'}">${esc(formatINR(netOwner1Balance))}</span></div>
+    </div>
+    <div class="card"><h3>${esc(partnerNames.owner2)} (50% Share)</h3>
+      <div class="row"><span>50% Net Profit Base:</span><span>${esc(formatINR(halfProfitShare))}</span></div>
+      <div class="row" style="color:#e11d48"><span>Total Deductions:</span><span>- ${esc(formatINR(totalOwner2Withdrawn))}</span></div>
+      <div class="row tot"><span>Remaining Share:</span><span style="color:${netOwner2Balance >= 0 ? '#059669' : '#e11d48'}">${esc(formatINR(netOwner2Balance))}</span></div>
+    </div>
+  </div>
+  <div style="font-weight:700;text-transform:uppercase;font-size:9.5px;color:#334155">Itemized Withdrawals (${data.drawings?.length || 0} Records)</div>
+  <table><thead><tr><th>Date</th><th>Partner</th><th>Voucher #</th><th class="num">Amount (₹)</th><th>Mode</th><th>Reason</th></tr></thead><tbody>${rowsHtml}</tbody></table>
+  <div class="sigs"><div class="sig"><strong>${esc(partnerNames.owner1)}</strong><div style="font-size:9px;color:#64748b">Partner Signature</div></div><div class="sig"><strong>${esc(partnerNames.owner2)}</strong><div style="font-size:9px;color:#64748b">Partner Signature</div></div></div>
+</body></html>`;
+                  printHtmlDocument(html);
+                }}
                 className="px-4 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shadow-xs flex items-center gap-1.5 cursor-pointer"
               >
                 <Printer className="w-3.5 h-3.5" />

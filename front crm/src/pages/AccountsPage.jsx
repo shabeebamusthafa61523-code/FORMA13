@@ -64,7 +64,7 @@ const AccountsPage = () => {
   return (
     <div className="space-y-3">
       {/* Clean Minimal Accounts Header */}
-      <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 pb-2 flex flex-col md:flex-row md:items-center justify-between gap-2">
+      <div className="bg-white dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 pb-2 flex flex-col md:flex-row md:items-center justify-between gap-2 print:hidden">
         <div>
           <h1 className="text-xl font-bold text-slate-900 dark:text-white tracking-tight">
             Accounts
