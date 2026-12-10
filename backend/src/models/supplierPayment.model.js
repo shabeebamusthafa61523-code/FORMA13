@@ -26,6 +26,11 @@ const supplierPaymentSchema = new mongoose.Schema({
     default: 'Bank Transfer',
     trim: true
   },
+  paymentType: {
+    type: String,
+    enum: ['SETTLEMENT', 'ADVANCE'],
+    default: 'SETTLEMENT'
+  },
   referenceNo: {
     type: String,
     default: '',

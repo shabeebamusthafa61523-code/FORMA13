@@ -14,10 +14,12 @@ import {
   CheckCircle2, 
   Filter,
   DollarSign,
-  AlertCircle
+  AlertCircle,
+  Printer
 } from 'lucide-react';
 import { useToast } from '../components/ToastProvider';
 import ExcelExportButton from '../components/ExcelExportButton';
+import { exportTablePdf, printTableReport } from '../utils/reportExport';
 import { 
   getAdditionalIncomes, 
   createAdditionalIncome, 
@@ -245,6 +247,51 @@ const AdditionalIncomePage = () => {
     }));
   }, [filteredIncomes]);
 
+  const buildReportPayload = useCallback(() => {
+    const filteredTotal = filteredIncomes.reduce((s, item) => s + (Number(item.amount) || 0), 0);
+    return {
+      title: 'Additional Income Statement',
+      subtitle: `Entries: ${filteredIncomes.length} • Mode Filter: ${paymentModeFilter}`,
+      summaryItems: [
+        { label: 'Filtered Inflow', value: `₹${filteredTotal.toLocaleString('en-IN')}` },
+        { label: 'All-Time Total', value: `₹${stats.totalAmount.toLocaleString('en-IN')}` },
+        { label: 'Bank & UPI', value: `₹${stats.bankAmount.toLocaleString('en-IN')}` },
+        { label: 'Cash', value: `₹${stats.cashAmount.toLocaleString('en-IN')}` }
+      ],
+      columns: ['#', 'Date', 'Income Source', 'Mode', 'Reference', 'Notes', 'Amount (₹)'],
+      rows: filteredIncomes.map((item, idx) => [
+        idx + 1,
+        item.date ? new Date(item.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—',
+        item.source || '',
+        item.paymentMode || 'Bank Transfer',
+        item.referenceNo || '—',
+        item.notes || '—',
+        `₹${Number(item.amount || 0).toLocaleString('en-IN')}`
+      ]),
+      totalRow: ['', '', `Total (${filteredIncomes.length} entries)`, '', '', '', `₹${filteredTotal.toLocaleString('en-IN')}`],
+      filename: `Additional_Income_${new Date().toISOString().split('T')[0]}.pdf`,
+      accentColor: [5, 150, 105],
+      accentHex: '#059669',
+      rightAlignCols: [0, 6]
+    };
+  }, [filteredIncomes, paymentModeFilter, stats]);
+
+  const handleDownloadPdf = () => {
+    if (filteredIncomes.length === 0) {
+      notify('No additional income records to export.', 'warning');
+      return;
+    }
+    exportTablePdf(buildReportPayload());
+  };
+
+  const handlePrint = () => {
+    if (filteredIncomes.length === 0) {
+      notify('No additional income records to print.', 'warning');
+      return;
+    }
+    printTableReport(buildReportPayload());
+  };
+
   return (
     <div className="p-4 sm:p-6 max-w-7xl mx-auto space-y-6">
       {/* Minimal Header */}
@@ -259,14 +306,34 @@ const AdditionalIncomePage = () => {
           </p>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <ExcelExportButton
             data={excelData}
-            filename={`Additional_Income_${new Date().toISOString().split('T')[0]}`}
+            fileName={`Additional_Income_${new Date().toISOString().split('T')[0]}`}
             sheetName="Additional Income"
-            buttonText="Export Excel"
-            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-medium transition cursor-pointer"
+            title="Excel"
+            className="py-2"
           />
+
+          <button
+            type="button"
+            onClick={handleDownloadPdf}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition cursor-pointer"
+            title="Download PDF"
+          >
+            <FileText size={14} className="text-rose-500" />
+            <span>PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handlePrint}
+            className="flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-medium transition cursor-pointer"
+            title="Print Statement"
+          >
+            <Printer size={14} className="text-indigo-500" />
+            <span>Print</span>
+          </button>
 
           <button
             onClick={fetchIncomes}

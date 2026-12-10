@@ -16,7 +16,9 @@ import {
   Sparkles,
   DollarSign,
   Calendar,
-  TrendingUp
+  TrendingUp,
+  FileText,
+  Printer
 } from 'lucide-react';
 import { 
   getExpenses, 
@@ -29,6 +31,7 @@ import {
 import { useToast } from '../components/ToastProvider';
 import ConfirmModal from '../components/ConfirmModal';
 import ExcelExportButton from '../components/ExcelExportButton';
+import { exportTablePdf, printTableReport } from '../utils/reportExport';
 
 const PAYMENT_MODES = ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit/Pay Later'];
 
@@ -418,6 +421,52 @@ const GeneralExpensePage = () => {
     }));
   }, [filteredExpenses]);
 
+  const buildReportPayload = useCallback(() => {
+    const filteredTotal = filteredExpenses.reduce((s, exp) => s + (parseFloat(exp.amount || 0) || 0), 0);
+    return {
+      title: 'General Expense Register',
+      subtitle: `Vouchers: ${filteredExpenses.length} • Period: ${dateRange} • Mode: ${selectedPaymentMode}`,
+      summaryItems: [
+        { label: 'Filtered Total', value: `₹${filteredTotal.toLocaleString('en-IN')}` },
+        { label: "Today's Total", value: `₹${stats.todayTotal.toLocaleString('en-IN')}` },
+        { label: 'This Month', value: `₹${stats.thisMonthTotal.toLocaleString('en-IN')}` },
+        { label: 'All-Time Total', value: `₹${stats.overallTotal.toLocaleString('en-IN')}` }
+      ],
+      columns: ['#', 'Date', 'Category', 'Paid To', 'Mode', 'Description / Purpose', 'Status', 'Amount (₹)'],
+      rows: filteredExpenses.map((exp, idx) => [
+        idx + 1,
+        exp.date ? new Date(exp.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—',
+        exp.categoryName || exp.category?.name || 'General',
+        exp.paidTo || '—',
+        exp.paymentMode || 'Cash',
+        exp.description || '—',
+        exp.status || 'APPROVED',
+        `₹${Number(exp.amount || 0).toLocaleString('en-IN')}`
+      ]),
+      totalRow: ['', '', `Total (${filteredExpenses.length} vouchers)`, '', '', '', '', `₹${filteredTotal.toLocaleString('en-IN')}`],
+      filename: `General_Expenses_${new Date().toISOString().split('T')[0]}.pdf`,
+      accentColor: [79, 70, 229],
+      accentHex: '#4f46e5',
+      rightAlignCols: [0, 7]
+    };
+  }, [filteredExpenses, dateRange, selectedPaymentMode, stats]);
+
+  const handleDownloadPdf = () => {
+    if (filteredExpenses.length === 0) {
+      showToast('No general expense records to export.', 'warning');
+      return;
+    }
+    exportTablePdf(buildReportPayload());
+  };
+
+  const handlePrint = () => {
+    if (filteredExpenses.length === 0) {
+      showToast('No general expense records to print.', 'warning');
+      return;
+    }
+    printTableReport(buildReportPayload());
+  };
+
   return (
     <div className="space-y-3 pb-6">
       {/* ── 1. Minimal Header Strip ── */}
@@ -433,7 +482,7 @@ const GeneralExpensePage = () => {
         </div>
 
         {/* Action Controls */}
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             onClick={() => {
               fetchCategories();
@@ -452,6 +501,26 @@ const GeneralExpensePage = () => {
             title="Excel"
             size="sm"
           />
+
+          <button
+            type="button"
+            onClick={handleDownloadPdf}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold transition cursor-pointer"
+            title="Download PDF"
+          >
+            <FileText size={13} className="text-rose-500" />
+            <span>PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={handlePrint}
+            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-semibold transition cursor-pointer"
+            title="Print General Expenses"
+          >
+            <Printer size={13} className="text-indigo-500" />
+            <span>Print</span>
+          </button>
 
           <button
             onClick={handleToggleForm}
