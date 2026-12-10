@@ -11,6 +11,7 @@ import {
   recalculateIncomeStatus,
   getISTDayBounds,
   getAllocatedSupplierPaymentMap,
+  getVendorAdvancePools,
   ACTIVE_INCOME_QUERY,
   NON_REJECTED_EXPENSE_QUERY,
   getPaidIncomeAmount,
@@ -4703,7 +4704,7 @@ export const deletePartnerDrawing = async (req, res) => {
 export const recordSupplierPayment = async (req, res) => {
   try {
     const { id } = req.params;
-    const { amount, date, paymentMode, referenceNo, fabricationJobId, notes } = req.body;
+    const { amount, date, paymentMode, referenceNo, fabricationJobId, notes, paymentType } = req.body;
 
     if (!amount || Number(amount) <= 0) {
       return res.status(400).json({ success: false, message: "Valid payment amount greater than 0 is required." });
@@ -4714,6 +4715,7 @@ export const recordSupplierPayment = async (req, res) => {
       return res.status(404).json({ success: false, message: "Supplier not found." });
     }
 
+    const resolvedPaymentType = String(paymentType || '').toUpperCase() === 'ADVANCE' ? 'ADVANCE' : 'SETTLEMENT';
     const paymentAmount = Number(amount);
     const paymentDate = date ? new Date(date) : new Date();
     const cleanMode = paymentMode || "Bank Transfer";
@@ -4723,11 +4725,20 @@ export const recordSupplierPayment = async (req, res) => {
       date: paymentDate,
       amount: paymentAmount,
       paymentMode: cleanMode,
+      paymentType: resolvedPaymentType,
       referenceNo: referenceNo ? referenceNo.trim() : "",
       fabricationJobId: fabricationJobId ? fabricationJobId.trim() : null,
       notes: notes ? notes.trim() : "",
       recordedBy: req.user?._id || null
     });
+
+    if (resolvedPaymentType === 'ADVANCE') {
+      return res.status(201).json({
+        success: true,
+        message: `Advance payment of ₹${paymentAmount} recorded for ${vendor.name}.`,
+        data: payment
+      });
+    }
 
     const refFallback = referenceNo ? referenceNo.trim() : ("PAY-" + String(payment._id).slice(-6));
     let remainingToApply = paymentAmount;
@@ -5099,14 +5110,16 @@ export const getSupplierLedger = async (req, res) => {
     const payments = await SupplierPayment.find({ vendor: vendor._id }).sort({ date: 1 }).lean();
     payments.forEach(pay => {
       const amt = Number(pay.amount || 0);
+      const isAdvance = pay.paymentType === 'ADVANCE';
       ledgerEntries.push({
         _id: pay._id,
         date: pay.date || pay.createdAt || new Date(),
         type: 'PAYMENT',
-        title: `Payment Made (${pay.paymentMode})`,
+        paymentType: pay.paymentType || 'SETTLEMENT',
+        title: isAdvance ? `Advance Payment (${pay.paymentMode})` : `Payment Made (${pay.paymentMode})`,
         refNo: pay.referenceNo || `PAY-${String(pay._id).slice(-6)}`,
         jobId: pay.fabricationJobId || null,
-        category: 'Payment Settlement',
+        category: isAdvance ? 'Supplier Advance' : 'Payment Settlement',
         paymentMode: pay.paymentMode,
         isCreditMode: false,
         debit: amt,
@@ -5353,10 +5366,20 @@ export const getSupplierLedger = async (req, res) => {
 
     const directCreditsDue = directCreditsLedger.reduce((s, c) => s + getSupplierCreditPaidAndDue(c).due, 0);
     const standaloneExpensesDue = standaloneCreditExpensesLedger.reduce((s, e) => s + getExpenseCreditPaidAndDue(e).due, 0);
-    const currentCreditBalance = Math.round((obSummary.due + directCreditsDue + workspacePendingDue + standaloneExpensesDue) * 100) / 100;
+    const grossCreditBalance = Math.round((obSummary.due + directCreditsDue + workspacePendingDue + standaloneExpensesDue) * 100) / 100;
+
+    const advancePools = getVendorAdvancePools({
+      vendors: [vendor],
+      payments,
+      jobs,
+      supplierCredits: directCreditsLedger,
+      expenses: standaloneCreditExpensesLedger
+    });
+    const availableAdvance = Math.round((advancePools[String(vendor._id)]?.availableAdvance || 0) * 100) / 100;
+    const currentCreditBalance = Math.round((grossCreditBalance - availableAdvance) * 100) / 100;
     const creditBilledTotal = Math.round((openingBal + creditPurchasesOnly) * 100) / 100;
-    const allocatedPaidTotal = Math.max(0, Math.round((creditBilledTotal - currentCreditBalance) * 100) / 100);
-    const unallocatedPaymentsTotal = Math.max(0, Math.round((totalPaid - allocatedPaidTotal) * 100) / 100);
+    const allocatedPaidTotal = Math.max(0, Math.round((totalPaid - availableAdvance) * 100) / 100);
+    const unallocatedPaymentsTotal = availableAdvance;
 
     return res.status(200).json({
       success: true,
@@ -5372,6 +5395,8 @@ export const getSupplierLedger = async (req, res) => {
           totalPaid,
           allocatedPaidTotal,
           unallocatedPaymentsTotal,
+          availableAdvance,
+          grossCreditBalance,
           currentCreditBalance,
           creditLimit: Number(vendor.creditLimit || 0),
           paymentTermsDays: Number(vendor.paymentTermsDays || 30),
@@ -5432,6 +5457,108 @@ export const recordSupplierCredit = async (req, res) => {
   }
 };
 
+const cleanupOrphanedSupplierPayments = async (removedAmountBySpId = new Map()) => {
+  for (const [spId, removedAmt] of removedAmountBySpId.entries()) {
+    if (!spId) continue;
+    const sp = await SupplierPayment.findById(spId).lean();
+    if (!sp || sp.paymentType === 'ADVANCE') continue;
+    if (Number(removedAmt || 0) + 0.01 < Number(sp.amount || 0)) continue;
+
+    const [usedInOb, usedInJob, usedInCredit, usedInExp] = await Promise.all([
+      Vendor.exists({ 'openingBalancePayments.supplierPaymentId': sp._id }),
+      FabricationJob.exists({
+        $or: [
+          { 'purchasesAndExpenses.payments.supplierPaymentId': sp._id },
+          { 'purchasesAndExpenses.creditSettlement.supplierPaymentId': sp._id }
+        ]
+      }),
+      SupplierCredit.exists({
+        $or: [{ supplierPaymentId: sp._id }, { 'payments.supplierPaymentId': sp._id }]
+      }),
+      Expense.exists({ 'creditPayments.supplierPaymentId': sp._id })
+    ]);
+
+    if (!usedInOb && !usedInJob && !usedInCredit && !usedInExp) {
+      await SupplierPayment.findByIdAndDelete(sp._id);
+    }
+  }
+};
+
+const collectRemovedSpAmounts = (paymentsList = [], fallbackSpId = null, fallbackAmt = 0) => {
+  const map = new Map();
+  if (Array.isArray(paymentsList) && paymentsList.length > 0) {
+    for (const p of paymentsList) {
+      if (!p?.supplierPaymentId) continue;
+      const key = String(p.supplierPaymentId);
+      map.set(key, (map.get(key) || 0) + (Number(p.amount) || 0));
+    }
+  } else if (fallbackSpId) {
+    map.set(String(fallbackSpId), Number(fallbackAmt) || 0);
+  }
+  return map;
+};
+
+const buildAdvanceSettlementEntries = async ({
+  vendor,
+  amount,
+  settleDate,
+  referenceNo = '',
+  notes = '',
+  recordedBy = null,
+  defaultLabel = 'Adjusted from Supplier Advance'
+}) => {
+  const regex = buildExactVendorNameRegex(vendor.name);
+  const [payments, jobs, supplierCredits, expensesRaw] = await Promise.all([
+    SupplierPayment.find({ vendor: vendor._id }).sort({ date: 1, createdAt: 1 }).lean(),
+    FabricationJob.find(
+      { $or: [{ 'purchasesAndExpenses.vendor': vendor._id }, { 'purchasesAndExpenses.vendorName': regex }] },
+      { purchasesAndExpenses: 1 }
+    ).lean(),
+    SupplierCredit.find({ vendor: vendor._id }).lean(),
+    Expense.find({
+      paidTo: regex,
+      'syncSource.fabricationItemId': null,
+      $or: [{ paymentMode: /credit/i }, { status: 'PENDING' }, { 'creditPayments.0': { $exists: true } }]
+    }).lean()
+  ]);
+
+  const pools = getVendorAdvancePools({
+    vendors: [vendor],
+    payments,
+    jobs,
+    supplierCredits,
+    expenses: expensesRaw.filter(isStandaloneCreditExpense)
+  });
+
+  const pool = pools[String(vendor._id)] || { availableAdvance: 0, chunks: [] };
+  if (pool.availableAdvance + 0.001 < amount) {
+    return {
+      error: `Insufficient supplier advance balance. Available advance is ₹${pool.availableAdvance.toLocaleString('en-IN')}.`
+    };
+  }
+
+  let toApply = amount;
+  const entries = [];
+  for (const { sp, remaining } of pool.chunks) {
+    if (toApply <= 0) break;
+    const chunkAmt = Math.min(remaining, toApply);
+    if (chunkAmt <= 0) continue;
+
+    entries.push({
+      date: settleDate,
+      amount: Math.round(chunkAmt * 100) / 100,
+      paymentMode: sp.paymentMode || 'Bank Transfer',
+      referenceNo: referenceNo || sp.referenceNo || 'ADV-ADJ',
+      notes: notes ? `[Advance Adjusted] ${notes}` : defaultLabel,
+      supplierPaymentId: sp._id,
+      recordedBy
+    });
+    toApply = Math.round((toApply - chunkAmt) * 100) / 100;
+  }
+
+  return { entries, remainingAdvance: Math.max(0, Math.round((pool.availableAdvance - amount) * 100) / 100) };
+};
+
 export const deleteSupplierCredit = async (req, res) => {
   try {
     const { id, creditId } = req.params;
@@ -5439,15 +5566,9 @@ export const deleteSupplierCredit = async (req, res) => {
     if (!credit) {
       return res.status(404).json({ success: false, message: 'Credit record not found.' });
     }
-    const spIds = new Set();
-    if (credit.supplierPaymentId) spIds.add(String(credit.supplierPaymentId));
-    for (const p of (credit.payments || [])) {
-      if (p?.supplierPaymentId) spIds.add(String(p.supplierPaymentId));
-    }
-    if (spIds.size > 0) {
-      await SupplierPayment.deleteMany({ _id: { $in: Array.from(spIds) } });
-    }
+    const removedMap = collectRemovedSpAmounts(credit.payments, credit.supplierPaymentId, credit.settledAmount || credit.amount);
     await SupplierCredit.findByIdAndDelete(credit._id);
+    await cleanupOrphanedSupplierPayments(removedMap);
     return res.status(200).json({
       success: true,
       message: 'Credit record deleted successfully.'
@@ -5469,10 +5590,13 @@ export const settleSupplierCredit = async (req, res) => {
       expenseId,
       amount,
       paymentMode = 'Bank Transfer',
+      useAdvance = false,
       referenceNo = '',
       date = new Date(),
       notes = ''
     } = req.body;
+
+    const isAdvanceMode = Boolean(useAdvance) || /^advance$/i.test(String(paymentMode || '').trim());
 
     const vendor = await Vendor.findById(id);
     if (!vendor) return res.status(404).json({ success: false, message: 'Supplier not found' });
@@ -5501,33 +5625,49 @@ export const settleSupplierCredit = async (req, res) => {
       }
 
       const settleDate = date ? new Date(date) : new Date();
-      const payment = await SupplierPayment.create({
-        vendor: vendor._id,
-        vendorName: vendor.name,
-        date: settleDate,
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: referenceNo || 'INIT-BAL',
-        notes: notes || `Settled Opening Credit Balance for ${vendor.name} (Paid ₹${settleAmount})`,
-        recordedBy: req.user?._id || null
-      });
-
+      let payment = null;
       if (!vendor.openingBalancePayments) vendor.openingBalancePayments = [];
-      vendor.openingBalancePayments.push({
-        date: settleDate,
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: payment.referenceNo,
-        notes: notes || '',
-        supplierPaymentId: payment._id,
-        recordedBy: req.user?._id || null
-      });
+
+      if (isAdvanceMode) {
+        const advResult = await buildAdvanceSettlementEntries({
+          vendor,
+          amount: settleAmount,
+          settleDate,
+          referenceNo: referenceNo || 'INIT-BAL',
+          notes,
+          recordedBy: req.user?._id || null,
+          defaultLabel: `Opening credit settled from Supplier Advance (₹${settleAmount})`
+        });
+        if (advResult.error) return res.status(400).json({ success: false, message: advResult.error });
+        vendor.openingBalancePayments.push(...advResult.entries);
+      } else {
+        payment = await SupplierPayment.create({
+          vendor: vendor._id,
+          vendorName: vendor.name,
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: referenceNo || 'INIT-BAL',
+          notes: notes || `Settled Opening Credit Balance for ${vendor.name} (Paid ₹${settleAmount})`,
+          recordedBy: req.user?._id || null
+        });
+        vendor.openingBalancePayments.push({
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: payment.referenceNo,
+          notes: notes || '',
+          supplierPaymentId: payment._id,
+          recordedBy: req.user?._id || null
+        });
+      }
       await vendor.save();
 
       const updatedOb = getOpeningBalanceSummary(vendor);
+      const viaLabel = isAdvanceMode ? 'Supplier Advance' : (paymentMode || 'Bank Transfer');
       const msg = updatedOb.due > 0
-        ? `Opening credit partially settled: ₹${settleAmount} paid via ${payment.paymentMode}. Remaining balance of ₹${updatedOb.due} kept as pending credit.`
-        : `Opening credit balance of ₹${obSummary.ob} fully settled via ${payment.paymentMode}.`;
+        ? `Opening credit partially settled: ₹${settleAmount} via ${viaLabel}. Remaining balance of ₹${updatedOb.due} kept as pending credit.`
+        : `Opening credit balance of ₹${obSummary.ob} fully settled via ${viaLabel}.`;
 
       return res.status(200).json({
         success: true,
@@ -5548,8 +5688,6 @@ export const settleSupplierCredit = async (req, res) => {
       if (!item) return res.status(404).json({ success: false, message: 'Purchase item not found in job' });
 
       const originalAmount = Number(item.amount || 0);
-
-      // Calculate how much has already been paid across payment logs
       const alreadyPaid = (item.payments && item.payments.length > 0)
         ? item.payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0)
         : Number(item.creditSettlement?.settledAmount || 0);
@@ -5560,7 +5698,6 @@ export const settleSupplierCredit = async (req, res) => {
       if (settleAmount <= 0) {
         return res.status(400).json({ success: false, message: 'Settlement amount must be greater than 0' });
       }
-
       if (settleAmount > currentDue) {
         return res.status(400).json({
           success: false,
@@ -5568,48 +5705,49 @@ export const settleSupplierCredit = async (req, res) => {
         });
       }
 
-      const payment = await SupplierPayment.create({
-        vendor: vendor._id,
-        vendorName: vendor.name,
-        date: date ? new Date(date) : new Date(),
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: referenceNo || item.billNumber || `SETTLE-${job.jobId}`,
-        fabricationJobId: job.jobId,
-        notes: notes || `Settled Credit for Job ${job.jobId}: ${item.itemDescription || item.category} (Paid ₹${settleAmount})`,
-        recordedBy: req.user?._id || null
-      });
+      const settleDate = date ? new Date(date) : new Date();
+      let payment = null;
+      if (!item.vendor) item.vendor = vendor._id;
+      if (!item.payments) item.payments = [];
 
-      if (!item.vendor) {
-        item.vendor = vendor._id;
+      if (isAdvanceMode) {
+        const advResult = await buildAdvanceSettlementEntries({
+          vendor,
+          amount: settleAmount,
+          settleDate,
+          referenceNo: referenceNo || item.billNumber || `ADV-${job.jobId}`,
+          notes,
+          recordedBy: req.user?._id || null,
+          defaultLabel: `Settled via Supplier Advance for Job ${job.jobId}`
+        });
+        if (advResult.error) return res.status(400).json({ success: false, message: advResult.error });
+        item.payments.push(...advResult.entries);
+      } else {
+        payment = await SupplierPayment.create({
+          vendor: vendor._id,
+          vendorName: vendor.name,
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: referenceNo || item.billNumber || `SETTLE-${job.jobId}`,
+          fabricationJobId: job.jobId,
+          notes: notes || `Settled Credit for Job ${job.jobId}: ${item.itemDescription || item.category} (Paid ₹${settleAmount})`,
+          recordedBy: req.user?._id || null
+        });
+        item.payments.push({
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: payment.referenceNo,
+          notes: notes || '',
+          supplierPaymentId: payment._id,
+          recordedBy: req.user?._id || null
+        });
       }
-      if (!item.payments) {
-        item.payments = [];
-      }
 
-      item.payments.push({
-        date: date ? new Date(date) : new Date(),
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: payment.referenceNo,
-        notes: notes || '',
-        supplierPaymentId: payment._id,
-        recordedBy: req.user?._id || null
-      });
-
+      recalculatePurchaseCreditSettlement(item);
       const newTotalPaid = item.payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0);
       const remainingBalance = Math.max(0, Math.round((originalAmount - newTotalPaid) * 100) / 100);
-
-      item.isCreditPurchase = true;
-      item.creditSettlement = {
-        isSettled: remainingBalance === 0,
-        settledDate: date ? new Date(date) : new Date(),
-        settledPaymentMode: paymentMode || 'Bank Transfer',
-        settledAmount: newTotalPaid,
-        referenceNo: payment.referenceNo,
-        notes: notes || '',
-        supplierPaymentId: payment._id
-      };
 
       await job.save();
 
@@ -5619,9 +5757,10 @@ export const settleSupplierCredit = async (req, res) => {
         console.error('[SettleCredit] Sync error:', syncErr);
       }
 
+      const viaLabel = isAdvanceMode ? 'Supplier Advance' : (paymentMode || 'Bank Transfer');
       const msg = remainingBalance > 0
-        ? `Credit bill partially settled: ₹${settleAmount} paid via ${payment.paymentMode}. Remaining balance of ₹${remainingBalance} kept as pending credit.`
-        : `Credit bill of ₹${settleAmount} fully settled via ${payment.paymentMode}. Job ${job.jobId} updated.`;
+        ? `Credit bill partially settled: ₹${settleAmount} via ${viaLabel}. Remaining balance of ₹${remainingBalance} kept as pending credit.`
+        : `Credit bill of ₹${settleAmount} fully settled via ${viaLabel}. Job ${job.jobId} updated.`;
 
       return res.status(200).json({
         success: true,
@@ -5638,7 +5777,6 @@ export const settleSupplierCredit = async (req, res) => {
       if (settleAmount <= 0) {
         return res.status(400).json({ success: false, message: 'Settlement amount must be greater than 0' });
       }
-
       if (settleAmount > currentDue) {
         return res.status(400).json({
           success: false,
@@ -5647,34 +5785,51 @@ export const settleSupplierCredit = async (req, res) => {
       }
 
       const settleDate = date ? new Date(date) : new Date();
-      const payment = await SupplierPayment.create({
-        vendor: vendor._id,
-        vendorName: vendor.name,
-        date: settleDate,
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: referenceNo || credit.billNumber || 'SETTLE-CREDIT',
-        notes: notes || `Settled Direct Credit Bill ${credit?.billNumber || ''} (Paid ₹${settleAmount} of ₹${originalAmount})`,
-        recordedBy: req.user?._id || null
-      });
-
+      let payment = null;
       if (!credit.payments) credit.payments = [];
-      credit.payments.push({
-        date: settleDate,
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: payment.referenceNo,
-        notes: notes || '',
-        supplierPaymentId: payment._id,
-        recordedBy: req.user?._id || null
-      });
+
+      if (isAdvanceMode) {
+        const advResult = await buildAdvanceSettlementEntries({
+          vendor,
+          amount: settleAmount,
+          settleDate,
+          referenceNo: referenceNo || credit.billNumber || 'ADV-ADJ',
+          notes,
+          recordedBy: req.user?._id || null,
+          defaultLabel: `Settled Direct Credit from Supplier Advance`
+        });
+        if (advResult.error) return res.status(400).json({ success: false, message: advResult.error });
+        credit.payments.push(...advResult.entries);
+      } else {
+        payment = await SupplierPayment.create({
+          vendor: vendor._id,
+          vendorName: vendor.name,
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: referenceNo || credit.billNumber || 'SETTLE-CREDIT',
+          notes: notes || `Settled Direct Credit Bill ${credit?.billNumber || ''} (Paid ₹${settleAmount} of ₹${originalAmount})`,
+          recordedBy: req.user?._id || null
+        });
+        credit.payments.push({
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: payment.referenceNo,
+          notes: notes || '',
+          supplierPaymentId: payment._id,
+          recordedBy: req.user?._id || null
+        });
+      }
+
       recalculateSupplierCreditSettlement(credit);
       await credit.save();
 
       const updatedDue = getSupplierCreditPaidAndDue(credit).due;
+      const viaLabel = isAdvanceMode ? 'Supplier Advance' : (paymentMode || 'Bank Transfer');
       const msg = updatedDue > 0
-        ? `Direct credit bill partially settled: ₹${settleAmount} paid via ${payment.paymentMode}. Remaining balance of ₹${updatedDue} kept as pending credit.`
-        : `Direct credit bill of ₹${originalAmount} fully settled via ${payment.paymentMode}.`;
+        ? `Direct credit bill partially settled: ₹${settleAmount} via ${viaLabel}. Remaining balance of ₹${updatedDue} kept as pending credit.`
+        : `Direct credit bill of ₹${originalAmount} fully settled via ${viaLabel}.`;
 
       return res.status(200).json({
         success: true,
@@ -5703,34 +5858,51 @@ export const settleSupplierCredit = async (req, res) => {
       }
 
       const settleDate = date ? new Date(date) : new Date();
-      const payment = await SupplierPayment.create({
-        vendor: vendor._id,
-        vendorName: vendor.name,
-        date: settleDate,
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: referenceNo || 'ACC-PUR',
-        notes: notes || `Settled Accounts Purchase Bill: ${expense.description || expense.categoryName} (Paid ₹${settleAmount} of ₹${originalAmount})`,
-        recordedBy: req.user?._id || null
-      });
-
+      let payment = null;
       if (!expense.creditPayments) expense.creditPayments = [];
-      expense.creditPayments.push({
-        date: settleDate,
-        amount: settleAmount,
-        paymentMode: paymentMode || 'Bank Transfer',
-        referenceNo: payment.referenceNo,
-        notes: notes || '',
-        supplierPaymentId: payment._id,
-        recordedBy: req.user?._id || null
-      });
+
+      if (isAdvanceMode) {
+        const advResult = await buildAdvanceSettlementEntries({
+          vendor,
+          amount: settleAmount,
+          settleDate,
+          referenceNo: referenceNo || 'ACC-PUR',
+          notes,
+          recordedBy: req.user?._id || null,
+          defaultLabel: `Settled Accounts Purchase from Supplier Advance`
+        });
+        if (advResult.error) return res.status(400).json({ success: false, message: advResult.error });
+        expense.creditPayments.push(...advResult.entries);
+      } else {
+        payment = await SupplierPayment.create({
+          vendor: vendor._id,
+          vendorName: vendor.name,
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: referenceNo || 'ACC-PUR',
+          notes: notes || `Settled Accounts Purchase Bill: ${expense.description || expense.categoryName} (Paid ₹${settleAmount} of ₹${originalAmount})`,
+          recordedBy: req.user?._id || null
+        });
+        expense.creditPayments.push({
+          date: settleDate,
+          amount: settleAmount,
+          paymentMode: paymentMode || 'Bank Transfer',
+          referenceNo: payment.referenceNo,
+          notes: notes || '',
+          supplierPaymentId: payment._id,
+          recordedBy: req.user?._id || null
+        });
+      }
+
       recalculateStandaloneExpenseCreditSettlement(expense);
       await expense.save();
 
       const updatedDue = getExpenseCreditPaidAndDue(expense).due;
+      const viaLabel = isAdvanceMode ? 'Supplier Advance' : (paymentMode || 'Bank Transfer');
       const msg = updatedDue > 0
-        ? `Purchase bill partially settled: ₹${settleAmount} paid via ${payment.paymentMode}. Remaining balance of ₹${updatedDue} kept as pending credit.`
-        : `Purchase bill of ₹${originalAmount} fully settled via ${payment.paymentMode}.`;
+        ? `Purchase bill partially settled: ₹${settleAmount} via ${viaLabel}. Remaining balance of ₹${updatedDue} kept as pending credit.`
+        : `Purchase bill of ₹${originalAmount} fully settled via ${viaLabel}.`;
 
       return res.status(200).json({
         success: true,
@@ -5761,16 +5933,10 @@ export const revertSettledSupplierCredit = async (req, res) => {
       String(itemId || '') === `init_${vendor._id}`;
 
     if (isOpeningTarget) {
-      const spIds = new Set(
-        (vendor.openingBalancePayments || [])
-          .map(p => p?.supplierPaymentId && String(p.supplierPaymentId))
-          .filter(Boolean)
-      );
-      if (spIds.size > 0) {
-        await SupplierPayment.deleteMany({ _id: { $in: Array.from(spIds) } });
-      }
+      const removedMap = collectRemovedSpAmounts(vendor.openingBalancePayments);
       vendor.openingBalancePayments = [];
       await vendor.save();
+      await cleanupOrphanedSupplierPayments(removedMap);
 
       return res.status(200).json({
         success: true,
@@ -5781,17 +5947,11 @@ export const revertSettledSupplierCredit = async (req, res) => {
       const credit = await SupplierCredit.findById(creditId);
       if (!credit) return res.status(404).json({ success: false, message: 'Supplier credit not found' });
 
-      const spIds = new Set();
-      if (credit.supplierPaymentId) spIds.add(String(credit.supplierPaymentId));
-      for (const p of (credit.payments || [])) {
-        if (p?.supplierPaymentId) spIds.add(String(p.supplierPaymentId));
-      }
-      if (spIds.size > 0) {
-        await SupplierPayment.deleteMany({ _id: { $in: Array.from(spIds) } });
-      }
+      const removedMap = collectRemovedSpAmounts(credit.payments, credit.supplierPaymentId, credit.settledAmount || credit.amount);
       credit.payments = [];
       recalculateSupplierCreditSettlement(credit);
       await credit.save();
+      await cleanupOrphanedSupplierPayments(removedMap);
 
       return res.status(200).json({
         success: true,
@@ -5803,18 +5963,12 @@ export const revertSettledSupplierCredit = async (req, res) => {
       const expense = await Expense.findById(targetExpId);
       if (!expense) return res.status(404).json({ success: false, message: 'Purchase expense bill not found' });
 
-      const spIds = new Set(
-        (expense.creditPayments || [])
-          .map(p => p?.supplierPaymentId && String(p.supplierPaymentId))
-          .filter(Boolean)
-      );
-      if (spIds.size > 0) {
-        await SupplierPayment.deleteMany({ _id: { $in: Array.from(spIds) } });
-      }
+      const removedMap = collectRemovedSpAmounts(expense.creditPayments);
       expense.creditPayments = [];
       expense.paymentMode = 'Credit/Pay Later';
       recalculateStandaloneExpenseCreditSettlement(expense);
       await expense.save();
+      await cleanupOrphanedSupplierPayments(removedMap);
 
       return res.status(200).json({
         success: true,
@@ -5834,11 +5988,18 @@ export const revertSettledSupplierCredit = async (req, res) => {
       const item = job.purchasesAndExpenses.id(itemId);
       if (!item) return res.status(404).json({ success: false, message: 'Purchase item not found in job' });
 
-      await clearPurchaseSettlementPayments(item, SupplierPayment);
+      const removedMap = collectRemovedSpAmounts(
+        item.payments,
+        item.creditSettlement?.supplierPaymentId,
+        item.creditSettlement?.settledAmount || item.amount
+      );
+      item.payments = [];
+      item.creditSettlement = undefined;
       item.paymentMode = 'Credit/Pay Later';
       item.isCreditPurchase = true;
 
       await job.save();
+      await cleanupOrphanedSupplierPayments(removedMap);
       try {
         await syncPurchaseOrExpense(job, item);
       } catch (syncErr) {

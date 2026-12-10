@@ -94,6 +94,7 @@ const SuppliersPage = () => {
   const [paymentForm, setPaymentForm] = useState({
     amount: '',
     paymentMode: 'Bank Transfer',
+    paymentType: 'SETTLEMENT',
     date: new Date().toISOString().split('T')[0],
     referenceNo: '',
     notes: ''
@@ -134,6 +135,7 @@ const SuppliersPage = () => {
   const [settleForm, setSettleForm] = useState({
     amount: '',
     paymentMode: 'Bank Transfer',
+    useAdvance: false,
     date: new Date().toISOString().split('T')[0],
     referenceNo: '',
     notes: ''
@@ -253,6 +255,7 @@ const SuppliersPage = () => {
     setSettleForm({
       amount: String(dueVal),
       paymentMode: 'Bank Transfer',
+      useAdvance: false,
       date: new Date().toISOString().split('T')[0],
       referenceNo: creditItem.refNo || creditItem.billNumber || '',
       notes: ''
@@ -273,7 +276,8 @@ const SuppliersPage = () => {
         creditId: selectedCreditToSettle.creditId,
         expenseId: selectedCreditToSettle.expenseId,
         amount: Number(settleForm.amount),
-        paymentMode: settleForm.paymentMode,
+        paymentMode: settleForm.useAdvance ? 'Advance' : settleForm.paymentMode,
+        useAdvance: Boolean(settleForm.useAdvance),
         referenceNo: settleForm.referenceNo,
         date: settleForm.date,
         notes: settleForm.notes
@@ -307,13 +311,15 @@ const SuppliersPage = () => {
     setCreditPurchasesData([]);
   };
 
-  // Open Record Payment Modal
-  const handleOpenPaymentModal = (supplier) => {
+  // Open Record Payment / Advance Modal
+  const handleOpenPaymentModal = (supplier, preferredType = null) => {
     setSupplierForPayment(supplier);
-    const balance = Number(supplier.creditBalance || 0);
+    const grossDue = Number(supplier.grossCreditBalance ?? Math.max(0, Number(supplier.creditBalance || 0)));
+    const resolvedType = preferredType || (grossDue > 0 ? 'SETTLEMENT' : 'ADVANCE');
     setPaymentForm({
-      amount: balance > 0 ? String(balance) : '',
+      amount: resolvedType === 'SETTLEMENT' && grossDue > 0 ? String(grossDue) : '',
       paymentMode: 'Bank Transfer',
+      paymentType: resolvedType,
       date: new Date().toISOString().split('T')[0],
       referenceNo: '',
       notes: ''
@@ -327,6 +333,7 @@ const SuppliersPage = () => {
     setPaymentForm({
       amount: '',
       paymentMode: 'Bank Transfer',
+      paymentType: 'SETTLEMENT',
       date: new Date().toISOString().split('T')[0],
       referenceNo: '',
       notes: ''
@@ -348,13 +355,18 @@ const SuppliersPage = () => {
       const res = await recordSupplierPayment(supId, {
         amount: amt,
         paymentMode: paymentForm.paymentMode,
+        paymentType: paymentForm.paymentType,
         date: paymentForm.date,
         referenceNo: paymentForm.referenceNo,
         notes: paymentForm.notes
       });
 
       if (res && res.success !== false) {
-        showToast(`Payment of ₹${amt.toLocaleString('en-IN')} recorded for ${supplierForPayment.name}.`, 'success');
+        showToast(
+          res.message ||
+            `${paymentForm.paymentType === 'ADVANCE' ? 'Advance' : 'Payment'} of ₹${amt.toLocaleString('en-IN')} recorded for ${supplierForPayment.name}.`,
+          'success'
+        );
         handleClosePaymentModal();
         fetchSuppliersList(true);
         if (isDrawerOpen && activeSupplier && (activeSupplier._id || activeSupplier.id) === supId) {
@@ -687,7 +699,8 @@ const SuppliersPage = () => {
       // Credit Status Filter
       if (creditFilter === 'WITH_DUES' && Number(sup.creditBalance || 0) <= 0) return false;
       if (creditFilter === 'LIMIT_EXCEEDED' && sup.creditStatus !== 'LIMIT_EXCEEDED') return false;
-      if (creditFilter === 'SETTLED' && Number(sup.creditBalance || 0) !== 0) return false;
+      if (creditFilter === 'ADVANCE' && !(Number(sup.availableAdvance || 0) > 0 || sup.creditStatus === 'ADVANCE')) return false;
+      if (creditFilter === 'SETTLED' && (Number(sup.creditBalance || 0) !== 0 || Number(sup.availableAdvance || 0) > 0)) return false;
 
       return true;
     });
@@ -698,13 +711,18 @@ const SuppliersPage = () => {
     let totalPurchasesCount = 0;
     let totalProcurementSpent = 0;
     let totalOutstandingPayable = 0;
+    let totalAdvanceBalance = 0;
     let suppliersWithDuesCount = 0;
 
     suppliers.forEach((s) => {
       const bal = Number(s.creditBalance || 0);
+      const adv = Number(s.availableAdvance || 0);
       if (bal > 0) {
         totalOutstandingPayable += bal;
         suppliersWithDuesCount++;
+      }
+      if (adv > 0) {
+        totalAdvanceBalance += adv;
       }
       totalPurchasesCount += Number(s.purchaseCount || 0);
       totalProcurementSpent += Number(s.totalPurchasesAmount || 0);
@@ -713,6 +731,7 @@ const SuppliersPage = () => {
     return {
       total: suppliers.length,
       totalOutstandingPayable,
+      totalAdvanceBalance,
       suppliersWithDuesCount,
       totalPurchasesCount,
       totalProcurementSpent
@@ -916,7 +935,7 @@ const SuppliersPage = () => {
       </div>
 
       {/* ── 2. Overview Metrics Cards Strip ── */}
-      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
+      <div className="grid grid-cols-2 lg:grid-cols-5 gap-2.5">
         {/* Total Outstanding Payables */}
         <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 shadow-2xs flex items-center justify-between">
           <div className="min-w-0">
@@ -929,6 +948,21 @@ const SuppliersPage = () => {
           </div>
           <div className="w-7 h-7 rounded-lg bg-rose-50 dark:bg-rose-950/50 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
             <CreditCard size={14} />
+          </div>
+        </div>
+
+        {/* Total Advance with Suppliers */}
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl px-3 py-2 shadow-2xs flex items-center justify-between">
+          <div className="min-w-0">
+            <span className="text-[10px] font-bold uppercase tracking-wider text-sky-500 dark:text-sky-400 block leading-tight">
+              Available Advances
+            </span>
+            <div className="text-base sm:text-lg font-bold text-sky-600 dark:text-sky-400 leading-tight">
+              ₹{stats.totalAdvanceBalance.toLocaleString('en-IN')}
+            </div>
+          </div>
+          <div className="w-7 h-7 rounded-lg bg-sky-50 dark:bg-sky-950/50 text-sky-600 dark:text-sky-400 flex items-center justify-center shrink-0">
+            <DollarSign size={14} />
           </div>
         </div>
 
@@ -1174,6 +1208,7 @@ const SuppliersPage = () => {
           >
             <option value="ALL">All Credit Status</option>
             <option value="WITH_DUES">Has Outstanding Due</option>
+            <option value="ADVANCE">Has Advance Balance</option>
             <option value="LIMIT_EXCEEDED">⚠️ Limit Exceeded</option>
             <option value="SETTLED">Settled / Clear</option>
           </select>
@@ -1263,25 +1298,32 @@ const SuppliersPage = () => {
 
                       {/* Credit Balance Badge */}
                       <td className="py-2 px-3 whitespace-nowrap">
-                        {sup.creditStatus === 'LIMIT_EXCEEDED' ? (
-                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-300">
-                            <AlertTriangle size={11} className="text-rose-600" />
-                            <span>₹{balance.toLocaleString('en-IN')} Due</span>
-                          </div>
-                        ) : balance > 0 ? (
-                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300">
-                            <span>₹{balance.toLocaleString('en-IN')} Due</span>
-                          </div>
-                        ) : balance < 0 ? (
-                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200">
-                            <span>₹{Math.abs(balance).toLocaleString('en-IN')} Advance</span>
-                          </div>
-                        ) : (
-                          <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200">
-                            <Check size={11} />
-                            <span>Settled</span>
-                          </div>
-                        )}
+                        <div className="flex flex-col items-start gap-0.5">
+                          {sup.creditStatus === 'LIMIT_EXCEEDED' ? (
+                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-300">
+                              <AlertTriangle size={11} className="text-rose-600" />
+                              <span>₹{balance.toLocaleString('en-IN')} Due</span>
+                            </div>
+                          ) : balance > 0 ? (
+                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-50 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300">
+                              <span>₹{balance.toLocaleString('en-IN')} Due</span>
+                            </div>
+                          ) : balance < 0 ? (
+                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[11px] font-bold bg-sky-50 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200">
+                              <span>₹{Math.abs(balance).toLocaleString('en-IN')} Advance</span>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-400 border border-emerald-200">
+                              <Check size={11} />
+                              <span>Settled</span>
+                            </div>
+                          )}
+                          {Number(sup.availableAdvance || 0) > 0 && balance >= 0 && (
+                            <span className="text-[10px] font-semibold text-sky-600 dark:text-sky-400">
+                              Adv: ₹{Number(sup.availableAdvance).toLocaleString('en-IN')}
+                            </span>
+                          )}
+                        </div>
                       </td>
 
                       {/* Credit Limit & Terms */}
@@ -1358,12 +1400,23 @@ const SuppliersPage = () => {
                           {/* Pay Button */}
                           <button
                             type="button"
-                            onClick={() => handleOpenPaymentModal(sup)}
+                            onClick={() => handleOpenPaymentModal(sup, 'SETTLEMENT')}
                             className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 border border-emerald-200/80 dark:border-emerald-800/60 transition cursor-pointer shadow-2xs"
                             title="Record Payment to Supplier"
                           >
                             <CreditCard size={11} />
                             <span>Pay</span>
+                          </button>
+
+                          {/* Advance Payment Button */}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenPaymentModal(sup, 'ADVANCE')}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 hover:bg-sky-100 border border-sky-200/80 dark:border-sky-800/60 transition cursor-pointer shadow-2xs"
+                            title="Record Advance Payment to Supplier"
+                          >
+                            <DollarSign size={11} />
+                            <span>Advance</span>
                           </button>
 
                           {/* View Credits Button */}
@@ -1438,12 +1491,12 @@ const SuppliersPage = () => {
             {/* Modal Header */}
             <div className="flex items-center justify-between border-b border-slate-200 dark:border-slate-800 pb-3">
               <div className="flex items-center gap-2.5">
-                <div className="w-8 h-8 rounded-xl bg-emerald-600 text-white flex items-center justify-center font-bold shadow-xs">
-                  <CreditCard size={16} />
+                <div className={`w-8 h-8 rounded-xl text-white flex items-center justify-center font-bold shadow-xs ${paymentForm.paymentType === 'ADVANCE' ? 'bg-sky-600' : 'bg-emerald-600'}`}>
+                  {paymentForm.paymentType === 'ADVANCE' ? <DollarSign size={16} /> : <CreditCard size={16} />}
                 </div>
                 <div>
                   <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                    Record Supplier Payment
+                    {paymentForm.paymentType === 'ADVANCE' ? 'Record Supplier Advance' : 'Record Supplier Payment'}
                   </h3>
                   <p className="text-[11px] text-slate-500">{supplierForPayment.name}</p>
                 </div>
@@ -1456,36 +1509,97 @@ const SuppliersPage = () => {
               </button>
             </div>
 
-            {/* Current Balance Banner */}
-            <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 flex items-center justify-between gap-2">
-              <div>
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
-                  Current Credit Due
-                </span>
-                <span className="text-base font-bold text-rose-600 dark:text-rose-400">
-                  ₹{Number(supplierForPayment.creditBalance || 0).toLocaleString('en-IN')}
-                </span>
-              </div>
-              {Number(supplierForPayment.creditBalance || 0) > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setPaymentForm({ ...paymentForm, amount: String(supplierForPayment.creditBalance) })}
-                  className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-200 cursor-pointer transition border border-emerald-300"
-                >
-                  Pay Full Balance
-                </button>
-              )}
+            {/* Payment Type Toggle */}
+            <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-slate-100 dark:bg-slate-800">
+              <button
+                type="button"
+                onClick={() => {
+                  const grossDue = Number(supplierForPayment.grossCreditBalance ?? Math.max(0, Number(supplierForPayment.creditBalance || 0)));
+                  setPaymentForm(prev => ({
+                    ...prev,
+                    paymentType: 'SETTLEMENT',
+                    amount: !prev.amount && grossDue > 0 ? String(grossDue) : prev.amount
+                  }));
+                }}
+                className={`py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                  paymentForm.paymentType === 'SETTLEMENT'
+                    ? 'bg-white dark:bg-slate-900 text-emerald-700 dark:text-emerald-400 shadow-2xs'
+                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                Settle Dues (FIFO)
+              </button>
+              <button
+                type="button"
+                onClick={() => setPaymentForm(prev => ({ ...prev, paymentType: 'ADVANCE', amount: '' }))}
+                className={`py-1.5 px-2.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                  paymentForm.paymentType === 'ADVANCE'
+                    ? 'bg-white dark:bg-slate-900 text-sky-700 dark:text-sky-400 shadow-2xs'
+                    : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                Advance Payment
+              </button>
             </div>
 
+            {/* Current Balance & Advance Banner */}
             {(() => {
-              const due = Number(supplierForPayment.creditBalance || 0);
+              const grossDue = Number(supplierForPayment.grossCreditBalance ?? Math.max(0, Number(supplierForPayment.creditBalance || 0)));
+              const availAdv = Number(supplierForPayment.availableAdvance || 0);
+              return (
+                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/60 flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-4">
+                    <div>
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-400 block">
+                        Pending Credit Bills
+                      </span>
+                      <span className="text-base font-bold text-rose-600 dark:text-rose-400">
+                        ₹{grossDue.toLocaleString('en-IN')}
+                      </span>
+                    </div>
+                    {availAdv > 0 && (
+                      <div className="pl-3 border-l border-slate-200 dark:border-slate-700">
+                        <span className="text-[10px] font-bold uppercase tracking-wider text-sky-500 block">
+                          Available Advance
+                        </span>
+                        <span className="text-base font-bold text-sky-600 dark:text-sky-400">
+                          ₹{availAdv.toLocaleString('en-IN')}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                  {paymentForm.paymentType === 'SETTLEMENT' && grossDue > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setPaymentForm({ ...paymentForm, amount: String(grossDue) })}
+                      className="px-2.5 py-1 text-[11px] font-bold rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 hover:bg-emerald-200 cursor-pointer transition border border-emerald-300"
+                    >
+                      Pay Full Due
+                    </button>
+                  )}
+                </div>
+              );
+            })()}
+
+            {(() => {
+              const due = Number(supplierForPayment.grossCreditBalance ?? Math.max(0, Number(supplierForPayment.creditBalance || 0)));
               const entering = Number(paymentForm.amount || 0);
+              if (paymentForm.paymentType === 'ADVANCE') {
+                return (
+                  <div className="p-2.5 rounded-xl bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800/80 text-[11px] text-sky-800 dark:text-sky-300 flex items-start gap-2">
+                    <DollarSign size={14} className="text-sky-600 shrink-0 mt-0.5" />
+                    <span>
+                      Records an <strong>Advance Payment</strong> to {supplierForPayment.name}. Cash/Bank updates immediately, existing pending credit bills remain untouched, and you can adjust this advance against any bill later.
+                    </span>
+                  </div>
+                );
+              }
               if (due <= 0) {
                 return (
                   <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
                     <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
                     <span>
-                      <strong>No pending credit due</strong> for {supplierForPayment.name}. Recording a payment will log an unallocated advance entry in the supplier ledger.
+                      <strong>No pending credit due</strong> for {supplierForPayment.name}. Recording a payment will add to their available advance balance.
                     </span>
                   </div>
                 );
@@ -1496,7 +1610,7 @@ const SuppliersPage = () => {
                   <div className="p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/80 text-[11px] text-amber-800 dark:text-amber-300 flex items-start gap-2">
                     <AlertTriangle size={14} className="text-amber-600 shrink-0 mt-0.5" />
                     <span>
-                      Amount exceeds pending due by <strong>₹{excess.toLocaleString('en-IN')}</strong>. ₹{due.toLocaleString('en-IN')} will settle pending credits and ₹{excess.toLocaleString('en-IN')} will remain as unallocated advance.
+                      Amount exceeds pending due by <strong>₹{excess.toLocaleString('en-IN')}</strong>. ₹{due.toLocaleString('en-IN')} will settle pending credits and ₹{excess.toLocaleString('en-IN')} will stay as available advance.
                     </span>
                   </div>
                 );
@@ -1592,7 +1706,7 @@ const SuppliersPage = () => {
                 <button
                   type="submit"
                   disabled={paymentSubmitting}
-                  className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold shadow-xs cursor-pointer flex items-center gap-1.5"
+                  className={`px-4 py-1.5 rounded-lg text-white font-bold shadow-xs cursor-pointer flex items-center gap-1.5 ${paymentForm.paymentType === 'ADVANCE' ? 'bg-sky-600 hover:bg-sky-700' : 'bg-emerald-600 hover:bg-emerald-700'}`}
                 >
                   {paymentSubmitting ? (
                     <>
@@ -1602,7 +1716,7 @@ const SuppliersPage = () => {
                   ) : (
                     <>
                       <Check size={12} />
-                      <span>Confirm & Record</span>
+                      <span>{paymentForm.paymentType === 'ADVANCE' ? 'Record Advance' : 'Confirm & Record'}</span>
                     </>
                   )}
                 </button>
@@ -1633,15 +1747,32 @@ const SuppliersPage = () => {
                     <h2 className="text-base font-bold text-slate-900 dark:text-white leading-tight truncate">
                       {activeSupplier.name}
                     </h2>
-                    {Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0) > 0 ? (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-300">
-                        ₹{Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0).toLocaleString('en-IN')} Due
-                      </span>
-                    ) : (
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300">
-                        Settled
-                      </span>
-                    )}
+                    {(() => {
+                      const netBal = Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0);
+                      const availAdv = Number(ledgerSummary?.availableAdvance ?? activeSupplier.availableAdvance ?? 0);
+                      return (
+                        <>
+                          {netBal > 0 ? (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950/60 text-rose-800 dark:text-rose-300 border border-rose-300">
+                              ₹{netBal.toLocaleString('en-IN')} Due
+                            </span>
+                          ) : netBal < 0 ? (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-100 dark:bg-sky-950/60 text-sky-800 dark:text-sky-300 border border-sky-300">
+                              ₹{Math.abs(netBal).toLocaleString('en-IN')} Advance
+                            </span>
+                          ) : (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300">
+                              Settled
+                            </span>
+                          )}
+                          {availAdv > 0 && netBal >= 0 && (
+                            <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-sky-50 dark:bg-sky-950/50 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                              Available Advance: ₹{availAdv.toLocaleString('en-IN')}
+                            </span>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                   <div className="flex items-center gap-3 text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
                     {activeSupplier.phone && <span>Tel: {activeSupplier.phone}</span>}
@@ -1973,16 +2104,26 @@ const SuppliersPage = () => {
                       <div className="text-base font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
                         ₹{(ledgerSummary?.totalPaid || 0).toLocaleString('en-IN')}
                       </div>
+                      {(ledgerSummary?.availableAdvance ?? ledgerSummary?.unallocatedPaymentsTotal ?? 0) > 0 && (
+                        <span className="text-[10px] text-sky-600 dark:text-sky-400 font-semibold block mt-0.5">
+                          Available Advance: ₹{Number(ledgerSummary?.availableAdvance ?? ledgerSummary?.unallocatedPaymentsTotal ?? 0).toLocaleString('en-IN')}
+                        </span>
+                      )}
                     </div>
 
-                    <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-rose-500 block">
-                        Balance Due
-                      </span>
-                      <div className="text-base font-bold text-rose-600 dark:text-rose-400 mt-0.5">
-                        ₹{Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0).toLocaleString('en-IN')}
-                      </div>
-                    </div>
+                    {(() => {
+                      const netBal = Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0);
+                      return (
+                        <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                          <span className={`text-[10px] font-bold uppercase tracking-wider block ${netBal < 0 ? 'text-sky-500' : 'text-rose-500'}`}>
+                            {netBal < 0 ? 'Net Advance Balance' : 'Balance Due'}
+                          </span>
+                          <div className={`text-base font-bold mt-0.5 ${netBal < 0 ? 'text-sky-600 dark:text-sky-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                            ₹{Math.abs(netBal).toLocaleString('en-IN')}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 rounded-xl p-2">
@@ -2219,26 +2360,31 @@ const SuppliersPage = () => {
 
                     <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
                       <span className="text-[10px] font-bold uppercase tracking-wider text-emerald-500 block">
-                        Total Paid (Settlements)
+                        Total Paid (Settlements & Adv)
                       </span>
                       <div className="text-base font-bold text-emerald-600 dark:text-emerald-400 mt-0.5">
                         ₹{(ledgerSummary?.totalPaid || 0).toLocaleString('en-IN')}
                       </div>
-                      {(ledgerSummary?.unallocatedPaymentsTotal || 0) > 0 && (
-                        <span className="text-[10px] text-emerald-600/80 dark:text-emerald-400/80 block mt-0.5">
-                          Unallocated: ₹{Number(ledgerSummary.unallocatedPaymentsTotal).toLocaleString('en-IN')}
+                      {(ledgerSummary?.availableAdvance ?? ledgerSummary?.unallocatedPaymentsTotal ?? 0) > 0 && (
+                        <span className="text-[10px] text-sky-600 dark:text-sky-400 font-semibold block mt-0.5">
+                          Available Advance: ₹{Number(ledgerSummary?.availableAdvance ?? ledgerSummary?.unallocatedPaymentsTotal ?? 0).toLocaleString('en-IN')}
                         </span>
                       )}
                     </div>
 
-                    <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
-                      <span className="text-[10px] font-bold uppercase tracking-wider text-rose-500 block">
-                        Current Balance Due
-                      </span>
-                      <div className="text-base font-bold text-rose-600 dark:text-rose-400 mt-0.5">
-                        ₹{Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0).toLocaleString('en-IN')}
-                      </div>
-                    </div>
+                    {(() => {
+                      const netBal = Number(ledgerSummary?.currentCreditBalance ?? activeSupplier.creditBalance ?? 0);
+                      return (
+                        <div className="bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-800 rounded-xl p-2.5">
+                          <span className={`text-[10px] font-bold uppercase tracking-wider block ${netBal < 0 ? 'text-sky-500' : 'text-rose-500'}`}>
+                            {netBal < 0 ? 'Net Advance Balance' : 'Current Balance Due'}
+                          </span>
+                          <div className={`text-base font-bold mt-0.5 ${netBal < 0 ? 'text-sky-600 dark:text-sky-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                            ₹{Math.abs(netBal).toLocaleString('en-IN')}
+                          </div>
+                        </div>
+                      );
+                    })()}
                   </div>
 
                   {/* Ledger Filters */}
@@ -2531,6 +2677,57 @@ const SuppliersPage = () => {
                 return null;
               })()}
 
+              {/* Optional: Adjust from Available Supplier Advance */}
+              {(() => {
+                const availAdv = Number(ledgerSummary?.availableAdvance ?? activeSupplier?.availableAdvance ?? 0);
+                const billDue = Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0);
+                if (availAdv <= 0) return null;
+                const enterAmt = Number(settleForm.amount || 0);
+                const remAdv = Math.max(0, Math.round((availAdv - enterAmt) * 100) / 100);
+                return (
+                  <div className={`p-2.5 rounded-xl border transition ${settleForm.useAdvance ? 'bg-sky-50 dark:bg-sky-950/40 border-sky-300 dark:border-sky-700' : 'bg-slate-50 dark:bg-slate-800/60 border-slate-200 dark:border-slate-700'}`}>
+                    <label className="flex items-center justify-between gap-2 cursor-pointer">
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={Boolean(settleForm.useAdvance)}
+                          onChange={(e) => {
+                            const checked = e.target.checked;
+                            setSettleForm(prev => ({
+                              ...prev,
+                              useAdvance: checked,
+                              amount: checked && Number(prev.amount || 0) > availAdv
+                                ? String(Math.min(billDue, availAdv))
+                                : prev.amount
+                            }));
+                          }}
+                          className="rounded border-sky-400 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                        />
+                        <span className="text-[11px] font-bold text-slate-800 dark:text-slate-100">
+                          Adjust from Available Advance
+                        </span>
+                      </div>
+                      <span className="text-[11px] font-bold text-sky-600 dark:text-sky-400">
+                        ₹{availAdv.toLocaleString('en-IN')} available
+                      </span>
+                    </label>
+                    {settleForm.useAdvance && (
+                      <div className="mt-1.5 text-[10.5px] text-sky-700 dark:text-sky-300">
+                        {enterAmt > availAdv ? (
+                          <span className="font-semibold text-rose-600 dark:text-rose-400">
+                            Amount exceeds available advance (₹{availAdv.toLocaleString('en-IN')}). Reduce settlement amount or uncheck Advance.
+                          </span>
+                        ) : (
+                          <span>
+                            No new Cash/Bank outflow is recorded. Remaining Advance after adjustment: <strong>₹{remAdv.toLocaleString('en-IN')}</strong>.
+                          </span>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
               <div className="grid grid-cols-2 gap-2.5">
                 <div>
                   <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
@@ -2549,16 +2746,22 @@ const SuppliersPage = () => {
                   <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-400 mb-1">
                     Payment Mode
                   </label>
-                  <select
-                    value={settleForm.paymentMode}
-                    onChange={(e) => setSettleForm({ ...settleForm, paymentMode: e.target.value })}
-                    className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-medium text-slate-900 dark:text-white cursor-pointer"
-                  >
-                    <option value="Bank Transfer">Bank Transfer</option>
-                    <option value="UPI">UPI</option>
-                    <option value="Cash">Cash</option>
-                    <option value="Cheque">Cheque</option>
-                  </select>
+                  {settleForm.useAdvance ? (
+                    <div className="w-full px-2.5 py-1.5 bg-sky-50 dark:bg-sky-950/40 border border-sky-200 dark:border-sky-800 rounded-xl text-xs font-bold text-sky-700 dark:text-sky-300">
+                      Supplier Advance
+                    </div>
+                  ) : (
+                    <select
+                      value={settleForm.paymentMode}
+                      onChange={(e) => setSettleForm({ ...settleForm, paymentMode: e.target.value })}
+                      className="w-full px-2.5 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-medium text-slate-900 dark:text-white cursor-pointer"
+                    >
+                      <option value="Bank Transfer">Bank Transfer</option>
+                      <option value="UPI">UPI</option>
+                      <option value="Cash">Cash</option>
+                      <option value="Cheque">Cheque</option>
+                    </select>
+                  )}
                 </div>
               </div>
 
@@ -2598,8 +2801,13 @@ const SuppliersPage = () => {
                 </button>
                 <button
                   type="submit"
-                  disabled={settleSubmitting || Number(settleForm.amount || 0) <= 0 || Number(settleForm.amount || 0) > Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0)}
-                  className="px-4 py-1.5 rounded-xl bg-amber-500 hover:bg-amber-600 active:scale-95 text-white font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  disabled={
+                    settleSubmitting ||
+                    Number(settleForm.amount || 0) <= 0 ||
+                    Number(settleForm.amount || 0) > Number(selectedCreditToSettle.dueAmount ?? selectedCreditToSettle.credit ?? selectedCreditToSettle.amount ?? 0) ||
+                    (settleForm.useAdvance && Number(settleForm.amount || 0) > Number(ledgerSummary?.availableAdvance ?? activeSupplier?.availableAdvance ?? 0))
+                  }
+                  className={`px-4 py-1.5 rounded-xl active:scale-95 text-white font-bold transition shadow-xs flex items-center gap-1.5 cursor-pointer disabled:opacity-50 ${settleForm.useAdvance ? 'bg-sky-600 hover:bg-sky-700' : 'bg-amber-500 hover:bg-amber-600'}`}
                 >
                   {settleSubmitting ? (
                     <>

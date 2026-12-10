@@ -163,9 +163,11 @@ export const getCashCapitalAmount = (cap) => {
 };
 
 export const getAllocatedSupplierPaymentMap = ({
+  vendors = [],
   jobs = [],
   supplierCredits = [],
-  expenses = []
+  expenses = [],
+  includeOpeningBalance = false
 } = {}) => {
   const allocatedBySpId = {};
   const addAlloc = (spId, amt) => {
@@ -173,6 +175,14 @@ export const getAllocatedSupplierPaymentMap = ({
     const key = String(spId);
     allocatedBySpId[key] = (allocatedBySpId[key] || 0) + (Number(amt) || 0);
   };
+
+  if (includeOpeningBalance) {
+    for (const v of (vendors || [])) {
+      for (const p of (v.openingBalancePayments || [])) {
+        addAlloc(p.supplierPaymentId, p.amount);
+      }
+    }
+  }
 
   for (const job of (jobs || [])) {
     for (const item of (job.purchasesAndExpenses || [])) {
@@ -201,6 +211,47 @@ export const getAllocatedSupplierPaymentMap = ({
   }
 
   return allocatedBySpId;
+};
+
+/**
+ * Computes FIFO unallocated SupplierPayment chunks (Available Advance) per vendor.
+ * Subtracts allocations across ALL 4 sources (including Vendor.openingBalancePayments).
+ */
+export const getVendorAdvancePools = ({
+  vendors = [],
+  payments = [],
+  jobs = [],
+  supplierCredits = [],
+  expenses = []
+} = {}) => {
+  const allocatedBySpId = getAllocatedSupplierPaymentMap({
+    vendors,
+    jobs,
+    supplierCredits,
+    expenses,
+    includeOpeningBalance: true
+  });
+
+  const sortedPayments = [...(payments || [])].sort(
+    (a, b) => new Date(a.date || a.createdAt || 0) - new Date(b.date || b.createdAt || 0)
+  );
+
+  const poolsByVendor = {};
+  for (const sp of sortedPayments) {
+    const vId = String(sp.vendor);
+    const totalAmt = Number(sp.amount || 0);
+    const allocAmt = Number(allocatedBySpId[String(sp._id)] || 0);
+    const remaining = Math.max(0, Math.round((totalAmt - allocAmt) * 100) / 100);
+    if (remaining <= 0) continue;
+
+    if (!poolsByVendor[vId]) {
+      poolsByVendor[vId] = { availableAdvance: 0, chunks: [] };
+    }
+    poolsByVendor[vId].availableAdvance = Math.round((poolsByVendor[vId].availableAdvance + remaining) * 100) / 100;
+    poolsByVendor[vId].chunks.push({ sp, remaining });
+  }
+
+  return poolsByVendor;
 };
 
 /**
@@ -454,7 +505,16 @@ export const aggregateVendorCreditBalances = ({
     });
   });
 
+  const poolsByVendor = getVendorAdvancePools({
+    vendors,
+    payments,
+    jobs,
+    supplierCredits: credits,
+    expenses: standaloneCreditExpenses
+  });
+
   let totalSupplierCreditPayable = 0;
+  let totalSupplierAdvance = 0;
   const enrichedVendors = (vendors || []).map(v => {
     const vId = String(v._id);
     const obSummary = getOpeningBalanceSummary(v);
@@ -469,7 +529,9 @@ export const aggregateVendorCreditBalances = ({
     const standaloneDue = Math.round(stats.standaloneDue * 100) / 100;
 
     const totalCreditPurchases = stats.creditPurchases + directCredit + stats.standaloneCreditTotal;
-    const balance = Math.round((obSummary.due + directCreditsDue + stats.workspacePendingDue + standaloneDue) * 100) / 100;
+    const grossCreditBalance = Math.round((obSummary.due + directCreditsDue + stats.workspacePendingDue + standaloneDue) * 100) / 100;
+    const availableAdvance = Math.round((poolsByVendor[vId]?.availableAdvance || 0) * 100) / 100;
+    const balance = Math.round((grossCreditBalance - availableAdvance) * 100) / 100;
     const totalPaid = Math.max(
       recordedSupplierPayments,
       obSummary.paid + (totalCreditPurchases - (directCreditsDue + stats.workspacePendingDue + standaloneDue))
@@ -477,6 +539,9 @@ export const aggregateVendorCreditBalances = ({
 
     if (balance > 0) {
       totalSupplierCreditPayable = Math.round((totalSupplierCreditPayable + balance) * 100) / 100;
+    }
+    if (availableAdvance > 0) {
+      totalSupplierAdvance = Math.round((totalSupplierAdvance + availableAdvance) * 100) / 100;
     }
 
     let status = 'SETTLED';
@@ -497,12 +562,14 @@ export const aggregateVendorCreditBalances = ({
       totalPurchasesAmount: stats.totalAmount + directCredit + stats.standaloneTotal,
       creditPurchasesAmount: totalCreditPurchases,
       totalPaidAmount: totalPaid,
+      grossCreditBalance,
+      availableAdvance,
       creditBalance: balance,
       creditStatus: status
     };
   });
 
-  return { enrichedVendors, totalSupplierCreditPayable };
+  return { enrichedVendors, totalSupplierCreditPayable, totalSupplierAdvance };
 };
 
 /**
