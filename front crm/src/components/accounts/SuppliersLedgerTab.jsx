@@ -20,6 +20,7 @@ import {
 import { getVendors } from '../../services/accountsService';
 import { useToast } from '../ToastProvider';
 import ExcelExportButton from '../ExcelExportButton';
+import { printTableReport } from '../../utils/reportExport';
 
 const API_BASE = (import.meta.env.VITE_API_URL || '/api').replace(/\/+$/, '');
 
@@ -173,7 +174,37 @@ const SuppliersLedgerTab = () => {
   const totalOutstandingDue = Math.max(0, totalBilled - totalPaid);
 
   const handlePrint = () => {
-    window.print();
+    if (filteredPurchases.length === 0) {
+      showToast('No supplier ledger entries to print.', 'warning');
+      return;
+    }
+    const vendorLabel = selectedVendorId === 'ALL'
+      ? 'All Suppliers / Vendors'
+      : (vendors.find(v => String(v._id || v.id) === String(selectedVendorId))?.name || 'Selected Supplier');
+    printTableReport({
+      title: `Suppliers & Vendors Ledger — ${vendorLabel}`,
+      subtitle: `${filteredPurchases.length} entries`,
+      accentHex: '#7e22ce',
+      summaryItems: [
+        { label: 'Total Billed', value: `₹${totalBilled.toLocaleString('en-IN')}` },
+        { label: 'Total Paid', value: `₹${totalPaid.toLocaleString('en-IN')}` },
+        { label: 'Balance Due', value: `₹${totalOutstandingDue.toLocaleString('en-IN')}` },
+        { label: 'Total Bills', value: String(filteredPurchases.length) }
+      ],
+      columns: ['#', 'Date', 'Bill / PO No', 'Supplier', 'Item / Description', 'Mode', 'Status', 'Amount (₹)'],
+      rightAlignCols: [0, 7],
+      rows: filteredPurchases.map((p, idx) => [
+        idx + 1,
+        p.date ? new Date(p.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—',
+        p.billNo || p.referenceNo || '—',
+        p.paidTo || p.vendorName || '—',
+        p.description || p.itemName || '—',
+        p.paymentMode || '—',
+        p.status || 'APPROVED',
+        `₹${Number(p.amount || p.totalAmount || 0).toLocaleString('en-IN')}`
+      ]),
+      totalRow: ['', '', '', '', '', '', 'Total Billed', `₹${totalBilled.toLocaleString('en-IN')}`]
+    });
   };
 
   return (

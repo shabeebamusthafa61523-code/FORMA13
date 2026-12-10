@@ -5,6 +5,9 @@ import SalaryPayment from '../models/salaryPayment.model.js';
 import ExpenseCategory from '../models/expenseCategory.model.js';
 import FabricationJob from '../models/fabricationJob.model.js';
 import EmployeeAdvance from '../models/employeeAdvance.model.js';
+import Vendor from '../models/vendor.model.js';
+import SupplierCredit from '../models/supplierCredit.model.js';
+import SupplierPayment from '../models/supplierPayment.model.js';
 import { deleteAdvanceRecoveryByWageId } from './employeeAdvance.service.js';
 
 /**
@@ -255,34 +258,84 @@ export const getVendorAdvancePools = ({
 };
 
 /**
- * Computes post-reconciliation Cash vs Bank outflows for supplier payments NOT represented
- * in Expenses or Direct SupplierCredits (i.e. Vendor Opening Balance settlements & Advances).
+ * Loads all unallocated SupplierPayment chunks across vendors using a single shared query path.
+ */
+export const loadSupplierAdvanceChunks = async () => {
+  const [vendors, jobs, payments, supplierCredits, expensesRaw] = await Promise.all([
+    Vendor.find({ isActive: true }, { openingBalancePayments: 1, name: 1 }).lean(),
+    FabricationJob.find({ 'purchasesAndExpenses.0': { $exists: true } }, { purchasesAndExpenses: 1 }).lean(),
+    SupplierPayment.find({}).lean(),
+    SupplierCredit.find({}).lean(),
+    Expense.find({
+      'syncSource.fabricationItemId': null,
+      $or: [{ paymentMode: /credit/i }, { status: 'PENDING' }, { 'creditPayments.0': { $exists: true } }]
+    }, { amount: 1, paymentMode: 1, status: 1, creditPayments: 1, creditSettledAmount: 1, creditSettlementBreakdown: 1, syncSource: 1, isPurchase: 1, type: 1 }).lean()
+  ]);
+
+  const pools = getVendorAdvancePools({
+    vendors,
+    payments,
+    jobs,
+    supplierCredits,
+    expenses: expensesRaw.filter(isStandaloneCreditExpense)
+  });
+
+  const chunks = [];
+  Object.values(pools).forEach(pool => {
+    (pool.chunks || []).forEach(({ sp, remaining }) => {
+      chunks.push({
+        sp,
+        remaining,
+        date: sp.date || sp.createdAt,
+        isCash: isCashMode(sp.paymentMode)
+      });
+    });
+  });
+
+  return chunks;
+};
+
+export const sumSupplierAdvanceChunksInRange = (chunks = [], startDate = null, endDate = null) => {
+  let totalAdvance = 0;
+  let cashAdvance = 0;
+  for (const ch of chunks) {
+    const dt = new Date(ch.date);
+    if (Number.isNaN(dt.getTime())) continue;
+    if (startDate && dt < startDate) continue;
+    if (endDate && dt > endDate) continue;
+    totalAdvance += Number(ch.remaining || 0);
+    if (ch.isCash) cashAdvance += Number(ch.remaining || 0);
+  }
+  return {
+    totalAdvance: Math.round(totalAdvance * 100) / 100,
+    cashAdvance: Math.round(cashAdvance * 100) / 100
+  };
+};
+
+/**
+ * Computes post-reconciliation Cash vs Bank outflows for Vendor Opening Balance payments.
+ * Unallocated Supplier Advances are already included in P&L / retainedSurplus / rawLedgerCash
+ * directly, so only Vendor Opening Balance settlements (non-operating debt) are adjusted here.
  */
 export const getPostAnchorNonOpVendorOutflows = ({
   anchorDate = null,
-  supplierPayments = [],
-  jobs = [],
-  supplierCredits = [],
-  expenses = []
+  vendors = []
 }) => {
   if (!anchorDate) return { cashOutflow: 0, bankOutflow: 0 };
   const anchorMs = new Date(anchorDate).getTime();
   if (Number.isNaN(anchorMs)) return { cashOutflow: 0, bankOutflow: 0 };
 
-  const allocatedBySpId = getAllocatedSupplierPaymentMap({ jobs, supplierCredits, expenses });
-
   let cashOutflow = 0;
   let bankOutflow = 0;
-  for (const sp of (supplierPayments || [])) {
-    const spMs = new Date(sp.createdAt || sp.date).getTime();
-    if (Number.isNaN(spMs) || spMs <= anchorMs) continue;
-    const unlinkedAmt = Math.max(
-      0,
-      Math.round(((Number(sp.amount) || 0) - (allocatedBySpId[String(sp._id)] || 0)) * 100) / 100
-    );
-    if (unlinkedAmt <= 0) continue;
-    if (isCashMode(sp.paymentMode)) cashOutflow += unlinkedAmt;
-    else bankOutflow += unlinkedAmt;
+  for (const v of (vendors || [])) {
+    for (const p of (v.openingBalancePayments || [])) {
+      const pMs = new Date(p.createdAt || p.date).getTime();
+      if (Number.isNaN(pMs) || pMs <= anchorMs) continue;
+      const amt = Number(p.amount || 0);
+      if (amt <= 0) continue;
+      if (isCashMode(p.paymentMode)) cashOutflow += amt;
+      else bankOutflow += amt;
+    }
   }
 
   return {
@@ -828,22 +881,65 @@ export const recalculatePurchaseCreditSettlement = (item) => {
   return item;
 };
 
-export const clearPurchaseSettlementPayments = async (item, SupplierPaymentModel) => {
-  if (!item) return;
-  const spIds = new Set();
-  if (item.creditSettlement?.supplierPaymentId) {
-    spIds.add(String(item.creditSettlement.supplierPaymentId));
+export const collectSpAmountsFromPayments = (paymentsList = [], fallbackSpId = null, fallbackAmt = 0) => {
+  const map = new Map();
+  if (Array.isArray(paymentsList) && paymentsList.length > 0) {
+    for (const p of paymentsList) {
+      if (!p?.supplierPaymentId) continue;
+      const key = String(p.supplierPaymentId);
+      map.set(key, (map.get(key) || 0) + (Number(p.amount) || 0));
+    }
+  } else if (fallbackSpId) {
+    map.set(String(fallbackSpId), Number(fallbackAmt) || 0);
   }
-  for (const p of (item.payments || [])) {
-    if (p?.supplierPaymentId) spIds.add(String(p.supplierPaymentId));
-  }
+  return map;
+};
 
-  if (spIds.size > 0 && SupplierPaymentModel) {
-    await SupplierPaymentModel.deleteMany({ _id: { $in: Array.from(spIds) } });
+export const cleanupOrphanedSupplierPayments = async (removedAmountBySpId = new Map(), SupplierPaymentModel = null) => {
+  if (!SupplierPaymentModel || !(removedAmountBySpId instanceof Map) || removedAmountBySpId.size === 0) return;
+
+  for (const [spId, removedAmt] of removedAmountBySpId.entries()) {
+    if (!spId) continue;
+    const sp = await SupplierPaymentModel.findById(spId).lean();
+    if (!sp || sp.paymentType === 'ADVANCE') continue;
+    if (Number(removedAmt || 0) + 0.01 < Number(sp.amount || 0)) continue;
+
+    const [usedInOb, usedInJob, usedInCredit, usedInExp] = await Promise.all([
+      Vendor.exists({ 'openingBalancePayments.supplierPaymentId': sp._id }),
+      FabricationJob.exists({
+        $or: [
+          { 'purchasesAndExpenses.payments.supplierPaymentId': sp._id },
+          { 'purchasesAndExpenses.creditSettlement.supplierPaymentId': sp._id }
+        ]
+      }),
+      SupplierCredit.exists({
+        $or: [{ supplierPaymentId: sp._id }, { 'payments.supplierPaymentId': sp._id }]
+      }),
+      Expense.exists({ 'creditPayments.supplierPaymentId': sp._id })
+    ]);
+
+    if (!usedInOb && !usedInJob && !usedInCredit && !usedInExp) {
+      await SupplierPaymentModel.findByIdAndDelete(sp._id);
+    }
   }
+};
+
+export const clearPurchaseSettlementPayments = async (item, SupplierPaymentModel, { deferCleanup = false } = {}) => {
+  if (!item) return new Map();
+  const removedMap = collectSpAmountsFromPayments(
+    item.payments,
+    item.creditSettlement?.supplierPaymentId,
+    item.creditSettlement?.settledAmount || item.amount
+  );
 
   item.payments = [];
   item.creditSettlement = undefined;
+
+  if (!deferCleanup && removedMap.size > 0 && SupplierPaymentModel) {
+    await cleanupOrphanedSupplierPayments(removedMap, SupplierPaymentModel);
+  }
+
+  return removedMap;
 };
 
 /**

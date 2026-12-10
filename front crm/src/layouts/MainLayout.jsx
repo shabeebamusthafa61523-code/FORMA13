@@ -55,7 +55,7 @@ const MainLayout = ({ children }) => {
   }, [location.pathname, refetchUser]);
 
   return (
-    <div className="min-h-screen bg-[#f8f7f4] dark:bg-[#0c1810] text-[#142217] dark:text-[#f3efe6] selection:bg-lime-200 selection:text-indigo-950 transition-colors duration-200">
+    <div className="min-h-screen print:min-h-0 bg-[#f8f7f4] dark:bg-[#0c1810] print:bg-white text-[#142217] dark:text-[#f3efe6] selection:bg-lime-200 selection:text-indigo-950 transition-colors duration-200">
       <Sidebar 
         isCollapsed={sidebarCollapsed} 
         setIsCollapsed={setSidebarCollapsed} 
@@ -68,11 +68,13 @@ const MainLayout = ({ children }) => {
         toggleMobileSidebar={() => setMobileSidebarOpen(prev => !prev)} 
       />
 
-      <main className={`pt-20 pb-8 px-3.5 sm:px-6 w-full max-w-full overflow-x-hidden min-h-screen transition-all duration-200 ${sidebarCollapsed ? 'lg:pl-24' : 'lg:pl-70'}`}>
+      <main className={`pt-20 pb-8 px-3.5 sm:px-6 w-full max-w-full overflow-x-hidden min-h-screen print:min-h-0 print:pt-0 print:pb-0 print:px-0 print:pl-0 print:overflow-visible transition-all duration-200 ${sidebarCollapsed ? 'lg:pl-24' : 'lg:pl-70'}`}>
         {children}
       </main>
 
-      <PwaInstallPrompt />
+      <div className="print:hidden">
+        <PwaInstallPrompt />
+      </div>
     </div>
   );
 };

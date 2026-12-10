@@ -233,7 +233,7 @@ const Navbar = ({ isSidebarCollapsed, toggleMobileSidebar }) => {
 
   return (
     <>
-      <header className={`fixed top-0 right-0 z-30 h-16 flex items-center justify-between px-3.5 sm:px-6 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/50 dark:border-slate-800/50 transition-all duration-300 transform ${
+      <header className={`fixed top-0 right-0 z-30 h-16 flex print:hidden items-center justify-between px-3.5 sm:px-6 bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border-b border-slate-200/50 dark:border-slate-800/50 transition-all duration-300 transform ${
         isVisible ? 'translate-y-0 opacity-100' : '-translate-y-full opacity-0'
       } ${isSidebarCollapsed ? 'lg:left-20' : 'lg:left-64'} left-0`}>
         

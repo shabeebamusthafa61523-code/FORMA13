@@ -23,6 +23,7 @@ import html2pdf from 'html2pdf.js';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
 import { useToast } from '../ToastProvider';
+import { printElementInIframe } from '../../utils/reportExport';
 
 // Number to Indian currency words
 export const convertNumberToWords = (num) => {
@@ -305,7 +306,11 @@ const PaymentReceiptModal = ({
   };
 
   const handlePrint = () => {
-    window.print();
+    printElementInIframe(receiptRef.current, {
+      title: `Payment_Receipt_${receiptNo || 'RCP'}`,
+      margin: '6mm',
+      fitOnePage: true
+    });
   };
 
   // WhatsApp Share Handler
