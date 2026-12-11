@@ -154,7 +154,7 @@ export const printHtmlDocument = (html, { width = 1120, height = 800, onBeforePr
  */
 export const printElementInIframe = (
   element,
-  { title = 'Document', margin = '6mm', fitOnePage = true } = {}
+  { title = 'Document', margin = '6mm', fitOnePage = true, minFitZoom = 0.5 } = {}
 ) => {
   if (!element) {
     window.print();
@@ -194,6 +194,8 @@ ${headStyles}
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
+  thead { display: table-header-group; }
+  tr { break-inside: avoid; page-break-inside: avoid; }
 </style>
 </head>
 <body>${clone.outerHTML}</body>
@@ -208,8 +210,10 @@ ${headStyles}
       if (!target) return;
       const measuredHeight = Math.max(target.scrollHeight || 0, doc.body.scrollHeight || 0);
       if (measuredHeight > 1030) {
-        const zoom = Math.max(0.45, Math.min(1, 1020 / measuredHeight));
-        target.style.zoom = String(Number(zoom.toFixed(3)));
+        const rawZoom = 1020 / measuredHeight;
+        if (rawZoom >= minFitZoom) {
+          target.style.zoom = String(Number(Math.min(1, rawZoom).toFixed(3)));
+        }
       }
     }
   });

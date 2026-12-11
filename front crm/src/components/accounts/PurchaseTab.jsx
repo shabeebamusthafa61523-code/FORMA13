@@ -14,11 +14,13 @@ import {
   TrendingDown,
   Building2,
   Calendar,
-  PackageCheck
+  PackageCheck,
+  Printer
 } from 'lucide-react';
 import { useToast } from '../ToastProvider';
 import ConfirmModal from '../ConfirmModal';
 import ExcelExportButton from '../ExcelExportButton';
+import { exportTablePdf, printTableReport } from '../../utils/reportExport';
 import VendorModal from './VendorModal';
 import AddItemOptionModal from './AddItemOptionModal';
 import { getVendors, deleteExpense, getExpenses } from '../../services/accountsService';
@@ -342,6 +344,87 @@ const PurchaseTab = () => {
             sheetName="Purchases"
             title="Export Excel"
           />
+
+          <button
+            type="button"
+            onClick={() => {
+              if (filteredPurchases.length === 0) {
+                showToast('No purchase records to export.', 'warning');
+                return;
+              }
+              const totalFiltered = filteredPurchases.reduce((s, p) => s + (Number(p.totalAmount || p.amount || 0)), 0);
+              exportTablePdf({
+                title: 'Purchase & Vendor Procurement Register',
+                subtitle: `${filteredPurchases.length} entries • Status: ${statusFilter}`,
+                filename: `Purchase_Register_${new Date().toISOString().split('T')[0]}.pdf`,
+                accentColor: [126, 34, 206],
+                summaryItems: [
+                  { label: 'Paid Outflow', value: `₹${totalPurchaseOutflow.toLocaleString('en-IN')}` },
+                  { label: 'Disbursed', value: `₹${totalPaidPurchase.toLocaleString('en-IN')}` },
+                  { label: 'Pending Payable', value: `₹${totalPendingPurchase.toLocaleString('en-IN')}` },
+                  { label: 'Filtered Total', value: `₹${totalFiltered.toLocaleString('en-IN')}` }
+                ],
+                columns: ['#', 'Bill / PO No', 'Date', 'Vendor', 'Item / Service', 'Mode', 'Status', 'Amount (₹)'],
+                rightAlignCols: [0, 7],
+                rows: filteredPurchases.map((p, idx) => [
+                  idx + 1,
+                  p.billNo || (p._id ? `PO-PUR-${String(p._id).slice(-4)}` : 'PO-PUR'),
+                  p.date ? new Date(p.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—',
+                  p.paidTo || p.vendorName || '—',
+                  p.itemName || p.description || '—',
+                  p.paymentMode || 'Cash',
+                  p.paymentStatus || p.status || 'APPROVED',
+                  `₹${Number(p.totalAmount || p.amount || 0).toLocaleString('en-IN')}`
+                ]),
+                totalRow: ['', '', '', '', '', '', 'Total', `₹${totalFiltered.toLocaleString('en-IN')}`]
+              });
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-rose-600 dark:text-rose-400 text-xs font-bold transition cursor-pointer"
+            title="Download Purchase Register PDF"
+          >
+            <FileText size={13} />
+            <span>PDF</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              if (filteredPurchases.length === 0) {
+                showToast('No purchase records to print.', 'warning');
+                return;
+              }
+              const totalFiltered = filteredPurchases.reduce((s, p) => s + (Number(p.totalAmount || p.amount || 0)), 0);
+              printTableReport({
+                title: 'Purchase & Vendor Procurement Register',
+                subtitle: `${filteredPurchases.length} entries • Status: ${statusFilter}`,
+                accentHex: '#7e22ce',
+                summaryItems: [
+                  { label: 'Paid Outflow', value: `₹${totalPurchaseOutflow.toLocaleString('en-IN')}` },
+                  { label: 'Disbursed', value: `₹${totalPaidPurchase.toLocaleString('en-IN')}` },
+                  { label: 'Pending Payable', value: `₹${totalPendingPurchase.toLocaleString('en-IN')}` },
+                  { label: 'Filtered Total', value: `₹${totalFiltered.toLocaleString('en-IN')}` }
+                ],
+                columns: ['#', 'Bill / PO No', 'Date', 'Vendor', 'Item / Service', 'Mode', 'Status', 'Amount (₹)'],
+                rightAlignCols: [0, 7],
+                rows: filteredPurchases.map((p, idx) => [
+                  idx + 1,
+                  p.billNo || (p._id ? `PO-PUR-${String(p._id).slice(-4)}` : 'PO-PUR'),
+                  p.date ? new Date(p.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—',
+                  p.paidTo || p.vendorName || '—',
+                  p.itemName || p.description || '—',
+                  p.paymentMode || 'Cash',
+                  p.paymentStatus || p.status || 'APPROVED',
+                  `₹${Number(p.totalAmount || p.amount || 0).toLocaleString('en-IN')}`
+                ]),
+                totalRow: ['', '', '', '', '', '', 'Total', `₹${totalFiltered.toLocaleString('en-IN')}`]
+              });
+            }}
+            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-indigo-600 dark:text-indigo-400 text-xs font-bold transition cursor-pointer"
+            title="Print Purchase Register"
+          >
+            <Printer size={13} />
+            <span>Print</span>
+          </button>
 
           {viewMode === 'list' ? (
             <button
