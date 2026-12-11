@@ -165,10 +165,17 @@ const SuppliersLedgerTab = () => {
     const totalAmt = Number(p.amount || p.totalAmount) || 0;
     const st = String(p.status || '').toUpperCase();
     if (st === 'APPROVED' || st === 'PAID') return sum + totalAmt;
-    if (st === 'PARTIAL' || st === 'PARTIALLY_PAID') {
-      return sum + Number(p.paidAmount || Math.round(totalAmt / 2));
+    if (typeof p.creditSettledAmount === 'number') {
+      return sum + Math.min(totalAmt, Math.max(0, p.creditSettledAmount));
     }
-    return sum; // PENDING = 0 paid
+    if (Array.isArray(p.creditPayments) && p.creditPayments.length > 0) {
+      const paidLogs = p.creditPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0);
+      return sum + Math.min(totalAmt, Math.max(0, paidLogs));
+    }
+    if (st === 'PARTIAL' || st === 'PARTIALLY_PAID') {
+      return sum + Number(p.paidAmount || 0);
+    }
+    return sum;
   }, 0);
 
   const totalOutstandingDue = Math.max(0, totalBilled - totalPaid);
@@ -181,6 +188,11 @@ const SuppliersLedgerTab = () => {
     const vendorLabel = selectedVendorId === 'ALL'
       ? 'All Suppliers / Vendors'
       : (vendors.find(v => String(v._id || v.id) === String(selectedVendorId))?.name || 'Selected Supplier');
+    const formatDt = (dVal) => {
+      if (!dVal) return '—';
+      const dt = new Date(dVal);
+      return Number.isNaN(dt.getTime()) ? '—' : dt.toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' });
+    };
     printTableReport({
       title: `Suppliers & Vendors Ledger — ${vendorLabel}`,
       subtitle: `${filteredPurchases.length} entries`,
@@ -195,7 +207,7 @@ const SuppliersLedgerTab = () => {
       rightAlignCols: [0, 7],
       rows: filteredPurchases.map((p, idx) => [
         idx + 1,
-        p.date ? new Date(p.date).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—',
+        formatDt(p.date),
         p.billNo || p.referenceNo || '—',
         p.paidTo || p.vendorName || '—',
         p.description || p.itemName || '—',

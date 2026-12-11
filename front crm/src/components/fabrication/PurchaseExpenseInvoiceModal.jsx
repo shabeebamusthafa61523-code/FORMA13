@@ -231,14 +231,23 @@ const PurchaseExpenseInvoiceModal = ({
       if (typeof html2pdfFunc === 'function') {
         await html2pdfFunc().set(opt).from(element).save();
       } else {
-        window.print();
+        handlePrint();
       }
     } catch (err) {
       console.error('Failed to generate PDF:', err);
-      window.print();
+      handlePrint();
     } finally {
       setDownloading(false);
     }
+  };
+
+  const handlePrint = () => {
+    printElementInIframe(invoiceRef.current, {
+      title: `Purchase_Invoice_${job?.jobId || 'FAB'}`,
+      margin: '6mm',
+      fitOnePage: true,
+      minFitZoom: 0.68
+    });
   };
 
   const modalContent = (
@@ -282,7 +291,7 @@ const PurchaseExpenseInvoiceModal = ({
 
             {/* Print Button */}
             <button
-              onClick={() => printElementInIframe(invoiceRef.current, { title: `Purchase_Invoice_${job?.jobId || 'FAB'}`, margin: '6mm', fitOnePage: true })}
+              onClick={handlePrint}
               className="flex items-center gap-1.5 px-3 py-2 text-slate-700 hover:bg-slate-100 rounded-xl text-xs font-bold transition-all cursor-pointer border border-slate-200"
               title="Print document"
             >
@@ -572,12 +581,22 @@ const PurchaseExpenseInvoiceModal = ({
                             {formatCurrency(item.amount)}
                           </td>
                           <td className="py-2 px-2 text-center">
-                            <span 
-                              className="px-2 py-0.5 rounded text-[9.5px] font-semibold whitespace-nowrap"
-                              style={{ backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #e2e8f0' }}
-                            >
-                              {item.paymentMode || 'Cash'}
-                            </span>
+                            {(() => {
+                              const isSettledCredit = /credit/i.test(item.paymentMode || '') && Boolean(item.creditSettlement?.isSettled);
+                              const modeLabel = isSettledCredit
+                                ? `Settled (${item.creditSettlement.settledPaymentMode || 'Bank'})`
+                                : (item.paymentMode || 'Cash');
+                              return (
+                                <span
+                                  className="px-2 py-0.5 rounded text-[9.5px] font-semibold whitespace-nowrap"
+                                  style={isSettledCredit
+                                    ? { backgroundColor: '#ecfdf5', color: '#047857', border: '1px solid #a7f3d0' }
+                                    : { backgroundColor: '#f1f5f9', color: '#334155', border: '1px solid #e2e8f0' }}
+                                >
+                                  {modeLabel}
+                                </span>
+                              );
+                            })()}
                           </td>
                         </tr>
                       );
