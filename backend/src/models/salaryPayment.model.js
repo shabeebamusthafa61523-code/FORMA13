@@ -31,7 +31,7 @@ const salaryPaymentSchema = new mongoose.Schema({
   },
   paymentMode: {
     type: String,
-    enum: ['Cash', 'Bank', 'UPI', 'Cheque', 'Bank Transfer'],
+    enum: ['Cash', 'Bank', 'UPI', 'Cheque', 'Bank Transfer', 'Credit/Pay Later'],
     default: 'Bank',
     required: true
   },

@@ -6,7 +6,10 @@ import {
   deletePurchaseOrExpense,
   recalculatePurchaseCreditSettlement,
   clearPurchaseSettlementPayments,
+  collectSpAmountsFromPayments,
   cleanupOrphanedSupplierPayments,
+  allocatePurchaseAdvanceAndBalance,
+  recalculateWageCreditSettlement,
   syncWageToSalaryAndExpense,
   deleteWageFromSalaryAndExpense,
   deleteEntireJobFinancials,
@@ -298,8 +301,9 @@ export const getFabricationJobs = async (req, res) => {
           purchasesCount: { $sum: '$purchasesCount' },
           totalPurchasesSum: { $sum: '$purchasesSum' },
           wagesCount: { $sum: '$wagesCount' },
-          totalWagesSum: { $sum: '$wagesSum' },
+          totalWagesSum: { $sum: { $ifNull: ['$financials.totalWages', '$wagesSum'] } },
           totalWageCredit: { $sum: { $ifNull: ['$financials.totalWageCredit', 0] } },
+          totalWagePendingCredit: { $sum: { $ifNull: ['$financials.totalWagePendingCredit', 0] } },
           siteExpensesCount: { $sum: '$siteExpensesCount' },
           totalSiteExpSum: { $sum: '$siteExpensesSum' },
           paymentsCount: { $sum: '$paymentsCount' },
@@ -328,7 +332,8 @@ export const getFabricationJobs = async (req, res) => {
           purchasesCount: aggRow.purchasesCount || 0,
           totalPurchasesSum: aggRow.totalPurchasesSum || 0,
           wagesCount: aggRow.wagesCount || 0,
-          totalWagesSum: Math.max(0, (aggRow.totalWagesSum || 0) - (aggRow.totalWageCredit || 0)),
+          totalWagesSum: aggRow.totalWagesSum || 0,
+          totalWagePendingCredit: aggRow.totalWagePendingCredit || 0,
           siteExpensesCount: aggRow.siteExpensesCount || 0,
           totalSiteExpSum: aggRow.totalSiteExpSum || 0,
           paymentsCount: aggRow.paymentsCount || 0,
@@ -977,6 +982,8 @@ export const addDailyWage = async (req, res) => {
       totalWage,
       advanceDeducted: requestedAdvanceDeducted,
       paymentMode = 'Cash',
+      paidNowAmount = 0,
+      paidNowMode = 'Cash',
       notes = ''
     } = req.body;
 
@@ -1001,8 +1008,15 @@ export const addDailyWage = async (req, res) => {
       return res.status(400).json({ success: false, message: advResult.error });
     }
 
-    job.dailyWages.push({
-      date: date ? new Date(date) : new Date(),
+    const wageDate = date ? new Date(date) : new Date();
+    const isCredit = /credit/i.test(paymentMode || '');
+    const initialPaid = isCredit
+      ? Math.min(advResult.netPayable, Math.max(0, Math.round((Number(paidNowAmount) || 0) * 100) / 100))
+      : 0;
+    const cleanPaidMode = /credit/i.test(paidNowMode || '') ? 'Cash' : (paidNowMode || 'Cash');
+
+    const newWagePayload = {
+      date: wageDate,
       employee: advResult.resolvedEmployee,
       employeeName: advResult.resolvedEmployeeName,
       workDescription: workDescription || '',
@@ -1013,9 +1027,25 @@ export const addDailyWage = async (req, res) => {
       totalWage: calcWage,
       advanceDeducted: advResult.advanceDeducted,
       netPayable: advResult.netPayable,
-      paymentMode: paymentMode || 'Cash',
+      paymentMode: isCredit ? 'Credit/Pay Later' : (paymentMode || 'Cash'),
+      isCreditWage: isCredit,
+      payments: initialPaid > 0
+        ? [{
+            date: wageDate,
+            amount: initialPaid,
+            paymentMode: cleanPaidMode,
+            notes: notes ? `${notes} (Paid at wage entry)` : 'Paid at wage entry',
+            recordedBy: req.user?.id || req.user?._id || null
+          }]
+        : [],
       notes
-    });
+    };
+
+    if (isCredit) {
+      recalculateWageCreditSettlement(newWagePayload);
+    }
+
+    job.dailyWages.push(newWagePayload);
 
     await job.save();
     try {
@@ -1073,7 +1103,16 @@ export const updateDailyWage = async (req, res) => {
     if (dailyRate !== undefined) wage.dailyRate = Number(dailyRate);
     if (overtimeHours !== undefined) wage.overtimeHours = Number(overtimeHours);
     if (overtimeRate !== undefined) wage.overtimeRate = Number(overtimeRate);
-    if (paymentMode !== undefined) wage.paymentMode = paymentMode || 'Cash';
+    if (paymentMode !== undefined) {
+      const wasCredit = /credit/i.test(wage.paymentMode || '') || Boolean(wage.isCreditWage);
+      const isNowCredit = /credit/i.test(paymentMode || '');
+      wage.paymentMode = isNowCredit ? 'Credit/Pay Later' : (paymentMode || 'Cash');
+      wage.isCreditWage = isNowCredit;
+      if (!isNowCredit || (!wasCredit && isNowCredit) || req.body.revertToCredit === true) {
+        wage.payments = [];
+        wage.creditSettlement = undefined;
+      }
+    }
     if (notes !== undefined) wage.notes = notes;
 
     if (totalWage !== undefined && totalWage !== null && totalWage !== '') {
@@ -1097,8 +1136,23 @@ export const updateDailyWage = async (req, res) => {
       return res.status(400).json({ success: false, message: advResult.error });
     }
 
+    if (/credit/i.test(wage.paymentMode || '') || wage.isCreditWage) {
+      const alreadyPaid = (wage.payments && wage.payments.length > 0)
+        ? wage.payments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+        : Number(wage.creditSettlement?.settledAmount || 0);
+      if (advResult.netPayable + 0.01 < alreadyPaid) {
+        return res.status(400).json({
+          success: false,
+          message: `Net payable wage (₹${advResult.netPayable}) cannot be less than already settled total (₹${alreadyPaid}). Delete settlement logs first.`
+        });
+      }
+    }
+
     wage.advanceDeducted = advResult.advanceDeducted;
     wage.netPayable = advResult.netPayable;
+    if ((/credit/i.test(wage.paymentMode || '') || wage.isCreditWage) && Array.isArray(wage.payments) && wage.payments.length > 0) {
+      recalculateWageCreditSettlement(wage);
+    }
 
     await job.save();
     try {
@@ -1141,6 +1195,96 @@ export const deleteDailyWage = async (req, res) => {
     });
   } catch (error) {
     console.error('Error deleting daily wage:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const settleJobWageCredit = async (req, res) => {
+  try {
+    const { id, wageId } = req.params;
+    const { amount, paymentMode = 'Cash', date, referenceNo = '', notes = '' } = req.body;
+
+    const job = await FabricationJob.findById(id);
+    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+
+    const wage = job.dailyWages.id(wageId);
+    if (!wage) return res.status(404).json({ success: false, message: 'Daily wage record not found' });
+
+    const netPayable = Math.max(
+      0,
+      Math.round(((Number(wage.totalWage) || 0) - Math.min(Number(wage.totalWage) || 0, Math.max(0, Number(wage.advanceDeducted) || 0))) * 100) / 100
+    );
+    const alreadyPaid = (wage.payments && wage.payments.length > 0)
+      ? wage.payments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+      : Number(wage.creditSettlement?.settledAmount || 0);
+    const currentDue = Math.max(0, Math.round((netPayable - alreadyPaid) * 100) / 100);
+
+    const settleAmount = Math.round((Number(amount !== undefined && amount !== '' ? amount : currentDue) || 0) * 100) / 100;
+    if (settleAmount <= 0) {
+      return res.status(400).json({ success: false, message: 'Settlement amount must be greater than 0.' });
+    }
+    if (settleAmount > currentDue + 0.01) {
+      return res.status(400).json({
+        success: false,
+        message: `Settlement amount (₹${settleAmount}) cannot exceed remaining due balance (₹${currentDue}).`
+      });
+    }
+
+    const cleanMode = /credit/i.test(paymentMode || '') ? 'Cash' : (paymentMode || 'Cash');
+    if (!Array.isArray(wage.payments)) wage.payments = [];
+    wage.payments.push({
+      date: date ? new Date(date) : new Date(),
+      amount: Math.min(currentDue, settleAmount),
+      paymentMode: cleanMode,
+      referenceNo: String(referenceNo || '').trim(),
+      notes: String(notes || '').trim() || `Wage payment (${cleanMode})`,
+      recordedBy: req.user?.id || req.user?._id || null
+    });
+
+    recalculateWageCreditSettlement(wage);
+    await job.save();
+    await syncWageToSalaryAndExpense(job, wage);
+
+    const updatedPaid = wage.creditSettlement?.settledAmount || 0;
+    const remDue = Math.max(0, Math.round((netPayable - updatedPaid) * 100) / 100);
+    return res.status(200).json({
+      success: true,
+      message: remDue > 0
+        ? `Wage payment of ₹${settleAmount.toLocaleString('en-IN')} recorded. Remaining due: ₹${remDue.toLocaleString('en-IN')}.`
+        : `Wage fully settled (₹${updatedPaid.toLocaleString('en-IN')} paid).`,
+      data: job
+    });
+  } catch (error) {
+    console.error('settleJobWageCredit Error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+export const deleteWagePaymentLog = async (req, res) => {
+  try {
+    const { id, wageId, paymentId } = req.params;
+    const job = await FabricationJob.findById(id);
+    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+
+    const wage = job.dailyWages.id(wageId);
+    if (!wage) return res.status(404).json({ success: false, message: 'Daily wage record not found' });
+
+    const log = wage.payments?.id(paymentId);
+    if (log) {
+      log.deleteOne();
+    }
+
+    recalculateWageCreditSettlement(wage);
+    await job.save();
+    await syncWageToSalaryAndExpense(job, wage);
+
+    return res.status(200).json({
+      success: true,
+      message: 'Wage payment log removed and credit due restored.',
+      data: job
+    });
+  } catch (error) {
+    console.error('deleteWagePaymentLog Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -1221,6 +1365,8 @@ export const addPurchaseExpense = async (req, res) => {
       rate = 0,
       amount,
       paymentMode = 'Cash',
+      useAdvance = false,
+      advanceAmount = null,
       receiptUrl = '',
       notes = ''
     } = req.body;
@@ -1235,13 +1381,32 @@ export const addPurchaseExpense = async (req, res) => {
       ? Number(amount)
       : (Number(quantity) * Number(rate));
 
+    const entryDate = date ? new Date(date) : new Date();
     let vendorDoc = null;
     if (vendorName && vendorName.trim()) {
       vendorDoc = await ensureVendorExists(vendorName, category);
     }
 
+    const advAlloc = (type === 'Purchase' && Boolean(useAdvance) && vendorDoc)
+      ? await allocatePurchaseAdvanceAndBalance({
+          vendor: vendorDoc,
+          totalAmount: calcAmount,
+          useAdvance: true,
+          requestedAdvance: advanceAmount,
+          paymentMode,
+          settleDate: entryDate,
+          referenceNo: billNumber || '',
+          fabricationJobId: job.jobId,
+          notes,
+          recordedBy: req.user?.id || req.user?._id || null
+        })
+      : { appliedAdvance: 0, paymentEntries: [] };
+
+    const usedAdvanceOnCreate = advAlloc.appliedAdvance > 0;
+    const isCredit = usedAdvanceOnCreate || /credit/i.test(paymentMode || '');
+
     job.purchasesAndExpenses.push({
-      date: date ? new Date(date) : new Date(),
+      date: entryDate,
       type,
       category,
       itemDescription: finalDescription,
@@ -1252,11 +1417,17 @@ export const addPurchaseExpense = async (req, res) => {
       unit,
       rate: Number(rate) || 0,
       amount: calcAmount,
-      paymentMode,
-      isCreditPurchase: /credit/i.test(paymentMode || ''),
+      paymentMode: usedAdvanceOnCreate ? 'Credit/Pay Later' : paymentMode,
+      isCreditPurchase: isCredit,
+      payments: usedAdvanceOnCreate ? advAlloc.paymentEntries : [],
       receiptUrl,
       notes
     });
+
+    if (usedAdvanceOnCreate) {
+      const newEntry = job.purchasesAndExpenses[job.purchasesAndExpenses.length - 1];
+      recalculatePurchaseCreditSettlement(newEntry);
+    }
 
     await job.save();
     try {
@@ -1266,7 +1437,10 @@ export const addPurchaseExpense = async (req, res) => {
 
     return res.status(201).json({
       success: true,
-      message: `${type} entry logged successfully`,
+      message: usedAdvanceOnCreate
+        ? `${type} recorded & settled ₹${advAlloc.appliedAdvance.toLocaleString('en-IN')} from Supplier Advance.`
+        : `${type} entry logged successfully`,
+      appliedAdvance: advAlloc.appliedAdvance || 0,
       data: job
     });
   } catch (error) {
@@ -2274,16 +2448,18 @@ export const deletePurchasePaymentLog = async (req, res) => {
     if (!item) return res.status(404).json({ success: false, message: 'Purchase record not found' });
 
     const payLog = item.payments.id(paymentId);
+    let removedMap = new Map();
     if (payLog) {
-      if (payLog.supplierPaymentId) {
-        await SupplierPayment.findByIdAndDelete(payLog.supplierPaymentId);
-      }
+      removedMap = collectSpAmountsFromPayments([payLog]);
       payLog.deleteOne();
     }
 
     recalculatePurchaseCreditSettlement(item);
 
     await job.save();
+    if (removedMap.size > 0) {
+      await cleanupOrphanedSupplierPayments(removedMap, SupplierPayment);
+    }
     await syncPurchaseOrExpense(job, item);
 
     return res.status(200).json({

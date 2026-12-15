@@ -98,9 +98,11 @@ const EditWageModal = ({ isOpen, onClose, record, onSuccess }) => {
 
     setSubmitting(true);
     try {
+      const deductions = Number(record.totalDeductions || record.advanceSalary || 0);
+      const netPay = Math.max(0, Number(amount) - deductions);
       const finalPaidVal = status === 'PARTIALLY_PAID'
-        ? Number(partialPaidAmount || 0)
-        : Number(amount);
+        ? Math.min(netPay || Number(amount), Math.max(0, Number(partialPaidAmount || 0)))
+        : (status === 'PENDING' ? 0 : netPay);
 
       const empObj = employees.find(u => (u._id || u.id) === selectedEmployeeId);
 
@@ -109,9 +111,10 @@ const EditWageModal = ({ isOpen, onClose, record, onSuccess }) => {
         employeeName: empObj?.name || record.employeeName,
         paidAmount: finalPaidVal,
         basicSalary: Number(amount),
+        totalEarnings: Number(amount),
         paymentDate,
         status,
-        paymentMode,
+        paymentMode: status === 'PENDING' ? 'Credit/Pay Later' : paymentMode,
         remarks: remarks ? remarks.trim() : '',
         daysWorked: Number(daysWorked || 1)
       };
@@ -257,8 +260,11 @@ const EditWageModal = ({ isOpen, onClose, record, onSuccess }) => {
                   className="w-full bg-slate-50 dark:bg-slate-950 border border-slate-300 dark:border-slate-700 rounded-xl p-2.5 font-medium outline-none focus:ring-2 focus:ring-indigo-500"
                 >
                   <option value="Cash">Cash Disbursal</option>
-                  <option value="Bank">Bank Transfer</option>
+                  <option value="Bank">Bank</option>
+                  <option value="Bank Transfer">Bank Transfer</option>
                   <option value="UPI">UPI / Online</option>
+                  <option value="Cheque">Cheque</option>
+                  <option value="Credit/Pay Later">Credit/Pay Later</option>
                 </select>
               </div>
             </div>

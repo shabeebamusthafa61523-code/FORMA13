@@ -101,9 +101,15 @@ const EmployeeLedgerTab = () => {
       if (newStatus === 'COMPLETED') {
         const target = recordObj || ledgerLogs.find(l => l._id === recordId);
         if (target) {
-          const tot = Number(target.basicSalary || target.totalEarnings || target.paidAmount || 0);
-          payload.paidAmount = tot;
+          const earnings = Number(target.totalEarnings || target.basicSalary || 0);
+          const deductions = Number(target.totalDeductions || target.advanceSalary || 0);
+          const netPayable = target.customNetPay !== undefined && target.customNetPay !== null && !isNaN(Number(target.customNetPay))
+            ? Number(target.customNetPay)
+            : Math.max(0, earnings - deductions);
+          payload.paidAmount = (netPayable > 0 || earnings > 0) ? netPayable : Number(target.paidAmount || 0);
         }
+      } else if (newStatus === 'PENDING') {
+        payload.paidAmount = 0;
       }
       const res = await updateSalaryPayment(recordId, payload);
       if (res?.success !== false) {

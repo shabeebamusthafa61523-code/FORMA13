@@ -21,6 +21,7 @@ import {
   getDailyReport,
   getMonthlyReport,
   getMonthlyPnLSummaryList,
+  getCurrentPnLSummary,
   getCategoryWiseReport,
   getSalaryReport,
   getTotalReport,
@@ -187,6 +188,7 @@ router.delete('/operations/:id', deleteOperation);
 router.get('/reports/daily', getDailyReport);
 router.get('/reports/monthly', getMonthlyReport);
 router.get('/reports/monthly-pnl-summary', getMonthlyPnLSummaryList);
+router.get('/reports/current-pnl', getCurrentPnLSummary);
 router.get('/reports/category-wise', getCategoryWiseReport);
 router.get('/reports/salary', getSalaryReport);
 router.get('/reports/total', getTotalReport);

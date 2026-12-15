@@ -30,6 +30,8 @@ router.delete('/jobs/:id/quotation-items/:itemId/sub-items/:subId', fabricationC
 router.post('/jobs/:id/wages', fabricationController.addDailyWage);
 router.put('/jobs/:id/wages/:wageId', fabricationController.updateDailyWage);
 router.delete('/jobs/:id/wages/:wageId', fabricationController.deleteDailyWage);
+router.post('/jobs/:id/wages/:wageId/settle', fabricationController.settleJobWageCredit);
+router.delete('/jobs/:id/wages/:wageId/payments/:paymentId', fabricationController.deleteWagePaymentLog);
 
 // 3B. Wage Credits (Advances & Deductions)
 router.post('/jobs/:id/wage-credits', fabricationController.addWageCredit);

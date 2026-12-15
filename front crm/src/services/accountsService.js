@@ -337,6 +337,11 @@ export const getMonthlyPnLSummary = async (year) => {
   return response.data;
 };
 
+export const getCurrentPnLSummary = async () => {
+  const response = await safeGet('/reports/current-pnl');
+  return response.data;
+};
+
 export const settleSupplierCredit = async (vendorId, data) => {
   const response = await safePost(`/vendors/${vendorId}/settle-credit`, data);
   return response.data;

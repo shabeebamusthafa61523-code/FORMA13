@@ -942,6 +942,35 @@ export const clearPurchaseSettlementPayments = async (item, SupplierPaymentModel
   return removedMap;
 };
 
+export const recalculateWageCreditSettlement = (wage) => {
+  if (!wage) return wage;
+  const payments = Array.isArray(wage.payments) ? wage.payments : [];
+  const newTotalPaid = Math.round(payments.reduce((sum, p) => sum + (Number(p.amount) || 0), 0) * 100) / 100;
+  const gross = Number(wage.totalWage) || 0;
+  const adv = Math.min(gross, Math.max(0, Number(wage.advanceDeducted) || 0));
+  const netPayable = Math.max(0, Math.round((gross - adv) * 100) / 100);
+  const remainingBalance = Math.max(0, Math.round((netPayable - newTotalPaid) * 100) / 100);
+
+  wage.paymentMode = 'Credit/Pay Later';
+  wage.isCreditWage = true;
+
+  if (newTotalPaid > 0) {
+    const latest = payments[payments.length - 1] || {};
+    wage.creditSettlement = {
+      isSettled: remainingBalance === 0,
+      settledDate: latest.date || wage.creditSettlement?.settledDate || null,
+      settledPaymentMode: latest.paymentMode || wage.creditSettlement?.settledPaymentMode || '',
+      settledAmount: newTotalPaid,
+      referenceNo: latest.referenceNo || '',
+      notes: latest.notes || ''
+    };
+  } else {
+    wage.creditSettlement = undefined;
+  }
+
+  return wage;
+};
+
 /**
  * 4. Sync Daily Wage to SalaryPayment & Expense collections
  */
@@ -953,15 +982,70 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
     const advanceDeducted = Math.min(totalWage, Math.max(0, Number(wage.advanceDeducted || 0)));
     const netPayable = Math.max(0, Math.round((totalWage - advanceDeducted) * 100) / 100);
     const wageDate = wage.date ? new Date(wage.date) : new Date();
-    const resolvedMonth = wageDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+    const isCreditWage = /credit/i.test(wage.paymentMode || '') || Boolean(wage.isCreditWage);
+    const wagePayments = Array.isArray(wage.payments) ? wage.payments : [];
 
-    // 1. Sync to SalaryPayment collection (uses netPayable so advance is not double-counted in P&L)
+    let creditSettledAmount = null;
+    let creditSettlementBreakdown = { cashAmount: 0, bankAmount: 0 };
+    let effectivePaidAmount = netPayable;
+    let effectivePayMode = normalizePaymentMode(wage.paymentMode || 'Cash');
+    let effectivePayDate = wageDate;
+    let salaryStatus = 'COMPLETED';
+    let expenseStatus = 'APPROVED';
+    let expenseCreditPayments = [];
+
+    if (isCreditWage) {
+      if (wagePayments.length > 0) {
+        const paidTotal = Math.round(wagePayments.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100) / 100;
+        const cashAmt = Math.round(
+          wagePayments.filter(p => isCashMode(p.paymentMode)).reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100
+        ) / 100;
+        creditSettledAmount = Math.min(netPayable, Math.max(0, paidTotal));
+        creditSettlementBreakdown = {
+          cashAmount: Math.min(creditSettledAmount, cashAmt),
+          bankAmount: Math.max(0, Math.round((creditSettledAmount - Math.min(creditSettledAmount, cashAmt)) * 100) / 100)
+        };
+        const latest = wagePayments[wagePayments.length - 1] || {};
+        effectivePayDate = latest.date ? new Date(latest.date) : wageDate;
+        effectivePayMode = normalizePaymentMode(latest.paymentMode || 'Cash');
+        expenseCreditPayments = wagePayments.map(p => ({
+          date: p.date || wageDate,
+          amount: Number(p.amount) || 0,
+          paymentMode: normalizePaymentMode(p.paymentMode || 'Cash'),
+          referenceNo: p.referenceNo || '',
+          notes: p.notes || '',
+          recordedBy: p.recordedBy || null
+        }));
+      } else if (wage.creditSettlement?.isSettled) {
+        const settledAmt = Math.min(netPayable, Number(wage.creditSettlement.settledAmount || netPayable));
+        const settledCash = isCashMode(wage.creditSettlement.settledPaymentMode);
+        creditSettledAmount = settledAmt;
+        creditSettlementBreakdown = {
+          cashAmount: settledCash ? settledAmt : 0,
+          bankAmount: settledCash ? 0 : settledAmt
+        };
+        effectivePayDate = wage.creditSettlement.settledDate ? new Date(wage.creditSettlement.settledDate) : wageDate;
+        effectivePayMode = normalizePaymentMode(wage.creditSettlement.settledPaymentMode || 'Cash');
+      } else {
+        creditSettledAmount = 0;
+        creditSettlementBreakdown = { cashAmount: 0, bankAmount: 0 };
+        effectivePayMode = 'Credit/Pay Later';
+      }
+
+      effectivePaidAmount = creditSettledAmount;
+      const remainingDue = Math.max(0, Math.round((netPayable - creditSettledAmount) * 100) / 100);
+      const isSettled = remainingDue === 0 && (creditSettledAmount > 0 || netPayable === 0 || Boolean(wage.creditSettlement?.isSettled));
+      salaryStatus = isSettled ? 'COMPLETED' : (creditSettledAmount > 0 ? 'PARTIALLY_PAID' : 'PENDING');
+      expenseStatus = isSettled ? 'APPROVED' : 'PENDING';
+    }
+
+    const resolvedMonth = effectivePayDate.toLocaleDateString('en-US', { month: 'long', year: 'numeric' });
+
+    // 1. Sync to SalaryPayment collection (uses effectivePaidAmount so unpaid/advance wages are not double-counted)
     let salaryRecord = await SalaryPayment.findOne({
       'syncSource.module': 'Fabrication',
       'syncSource.fabricationItemId': wage._id
     });
-
-    const wagePayMode = normalizePaymentMode(wage.paymentMode || 'Cash');
 
     const salaryData = {
       employee: wage.employee || null,
@@ -971,13 +1055,13 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
       totalEarnings: totalWage,
       advanceSalary: advanceDeducted,
       totalDeductions: advanceDeducted,
-      paidAmount: netPayable,
-      paymentDate: wageDate,
-      paymentMode: wagePayMode,
+      paidAmount: effectivePaidAmount,
+      paymentDate: effectivePayDate,
+      paymentMode: effectivePayMode,
       department: 'Fabrication',
       designation: wage.shiftType ? `Fabrication Worker - ${wage.shiftType}` : 'Fabrication Worker',
-      remarks: `Job: ${job.jobId} - ${wage.workDescription || ''}${wage.overtimeHours ? ` (OT: ${wage.overtimeHours} hrs)` : ''}${advanceDeducted > 0 ? ` [Adv Deducted: ₹${advanceDeducted}]` : ''}`.trim(),
-      status: 'COMPLETED',
+      remarks: `Job: ${job.jobId} - ${wage.workDescription || ''}${wage.overtimeHours ? ` (OT: ${wage.overtimeHours} hrs)` : ''}${advanceDeducted > 0 ? ` [Adv Deducted: ₹${advanceDeducted}]` : ''}${isCreditWage && netPayable > effectivePaidAmount ? ` [Credit Due: ₹${Math.round((netPayable - effectivePaidAmount) * 100) / 100}]` : ''}`.trim(),
+      status: salaryStatus,
       syncSource: {
         module: 'Fabrication',
         fabricationJobId: job.jobId,
@@ -1002,6 +1086,7 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
 
     if (netPayable > 0) {
       let salaryCategory = await ExpenseCategory.findOne({ name: { $regex: /^Salary$/i } });
+      const preservedRejected = expenseRecord && String(expenseRecord.status || '').toUpperCase() === 'REJECTED';
 
       const expenseData = {
         date: wageDate,
@@ -1011,11 +1096,15 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
         type: 'Salary',
         amount: netPayable,
         totalAmount: netPayable,
-        paymentMode: wagePayMode,
+        paymentMode: isCreditWage ? 'Credit/Pay Later' : effectivePayMode,
         paidTo: wage.employeeName || 'Fabrication Worker',
         description: `Daily Wage: ${wage.employeeName} [${job.jobId}] - ${wage.workDescription || wage.shiftType || 'Work'}${advanceDeducted > 0 ? ` (Net after ₹${advanceDeducted} adv deduction)` : ''}`.trim(),
         salaryPaymentId: salaryRecord._id,
-        status: 'APPROVED',
+        status: preservedRejected ? 'REJECTED' : expenseStatus,
+        creditSettledAmount,
+        creditSettlementBreakdown,
+        creditPayments: expenseCreditPayments,
+        actionAt: isCreditWage && creditSettledAmount > 0 ? effectivePayDate : null,
         syncSource: {
           module: 'Fabrication',
           fabricationJobId: job.jobId,
@@ -1026,6 +1115,8 @@ export const syncWageToSalaryAndExpense = async (job, wage) => {
 
       if (expenseRecord) {
         Object.assign(expenseRecord, expenseData);
+        expenseRecord.creditPayments = expenseCreditPayments;
+        expenseRecord.markModified('creditPayments');
         await expenseRecord.save();
       } else {
         expenseRecord = await Expense.create(expenseData);
@@ -1059,6 +1150,124 @@ export const deleteWageFromSalaryAndExpense = async (wageId) => {
   } catch (error) {
     console.error(`[FabricationAccountsSync] Error deleting salary/expense for wage ${wageId}:`, error);
   }
+};
+
+/**
+ * Syncs an Accounts-side SalaryPayment update/approval back to FabricationJob.dailyWages
+ * so Workspace, SalaryPayment, Expense (creditPayments), CashBook, and P&L stay 1:1 aligned.
+ */
+export const syncAccountsSalaryUpdateToFabrication = async (salaryPayment, { actorId = null, rawBody = {} } = {}) => {
+  if (
+    !salaryPayment ||
+    salaryPayment.syncSource?.module !== 'Fabrication' ||
+    !salaryPayment.syncSource?.fabricationJobId ||
+    !salaryPayment.syncSource?.fabricationItemId
+  ) {
+    return null;
+  }
+
+  const job = await FabricationJob.findOne({ jobId: salaryPayment.syncSource.fabricationJobId });
+  if (!job) return null;
+
+  const wage = job.dailyWages.id(salaryPayment.syncSource.fabricationItemId);
+  if (!wage) return null;
+
+  if (rawBody.employeeName !== undefined) {
+    wage.employeeName = String(salaryPayment.employeeName || wage.employeeName || '').trim();
+  }
+  if (rawBody.totalEarnings !== undefined || rawBody.basicSalary !== undefined) {
+    const nextTotal = Number(rawBody.totalEarnings ?? rawBody.basicSalary ?? wage.totalWage);
+    if (!Number.isNaN(nextTotal) && nextTotal >= 0) {
+      wage.totalWage = nextTotal;
+    }
+  }
+
+  const gross = Number(wage.totalWage) || 0;
+  const adv = Math.min(gross, Math.max(0, Number(wage.advanceDeducted) || 0));
+  const netPayable = Math.max(0, Math.round((gross - adv) * 100) / 100);
+  wage.netPayable = netPayable;
+
+  const statusUpper = String(salaryPayment.status || '').toUpperCase();
+  const cleanNonCreditMode = /credit/i.test(salaryPayment.paymentMode || '')
+    ? 'Cash'
+    : normalizePaymentMode(salaryPayment.paymentMode || 'Cash');
+  const payDate = salaryPayment.paymentDate ? new Date(salaryPayment.paymentDate) : new Date();
+
+  if (statusUpper === 'PENDING') {
+    wage.paymentMode = 'Credit/Pay Later';
+    wage.isCreditWage = true;
+    wage.payments = [];
+    wage.creditSettlement = undefined;
+  } else if (statusUpper === 'PARTIALLY_PAID') {
+    const targetPaid = Math.min(netPayable, Math.max(0, Math.round((Number(salaryPayment.paidAmount) || 0) * 100) / 100));
+    wage.paymentMode = 'Credit/Pay Later';
+    wage.isCreditWage = true;
+    const existingLogs = Array.isArray(wage.payments) ? wage.payments : [];
+    const existingPaid = Math.round(existingLogs.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100) / 100;
+
+    if (Math.abs(existingPaid - targetPaid) > 0.01) {
+      if (targetPaid <= 0) {
+        wage.payments = [];
+      } else if (targetPaid > existingPaid) {
+        wage.payments = [
+          ...existingLogs,
+          {
+            date: payDate,
+            amount: Math.round((targetPaid - existingPaid) * 100) / 100,
+            paymentMode: cleanNonCreditMode,
+            notes: salaryPayment.remarks || 'Partial payment recorded from Accounts',
+            recordedBy: actorId
+          }
+        ];
+      } else {
+        wage.payments = [
+          {
+            date: payDate,
+            amount: targetPaid,
+            paymentMode: cleanNonCreditMode,
+            notes: salaryPayment.remarks || 'Adjusted from Accounts',
+            recordedBy: actorId
+          }
+        ];
+      }
+    }
+    recalculateWageCreditSettlement(wage);
+  } else if (statusUpper === 'COMPLETED' || statusUpper === 'APPROVED') {
+    const wasCredit = Boolean(wage.isCreditWage) || /credit/i.test(wage.paymentMode || '');
+    if (wasCredit) {
+      const existingLogs = Array.isArray(wage.payments) ? wage.payments : [];
+      const existingPaid = Math.round(existingLogs.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100) / 100;
+      const rem = Math.max(0, Math.round((netPayable - existingPaid) * 100) / 100);
+      if (rem > 0) {
+        wage.payments = [
+          ...existingLogs,
+          {
+            date: payDate,
+            amount: rem,
+            paymentMode: cleanNonCreditMode,
+            notes: salaryPayment.remarks || 'Settled via Accounts',
+            recordedBy: actorId
+          }
+        ];
+      }
+      recalculateWageCreditSettlement(wage);
+    } else {
+      wage.paymentMode = cleanNonCreditMode;
+      wage.payments = [];
+      wage.creditSettlement = undefined;
+    }
+  }
+
+  await job.save();
+  const savedWage = job.dailyWages.id(wage._id);
+  await syncWageToSalaryAndExpense(job, savedWage);
+  if (statusUpper === 'REJECTED') {
+    await Promise.all([
+      SalaryPayment.findByIdAndUpdate(salaryPayment._id, { status: 'REJECTED' }),
+      Expense.updateMany({ salaryPaymentId: salaryPayment._id }, { $set: { status: 'REJECTED' } })
+    ]);
+  }
+  return job;
 };
 
 /**
@@ -1155,4 +1364,170 @@ export const syncAllJobsToAccounts = async () => {
     console.error('[FabricationAccountsSync] Error in syncAllJobsToAccounts:', error);
     return { success: false, error: error.message };
   }
+};
+
+/**
+ * Allocates from a vendor's FIFO Available Advance chunks (SupplierPayment pool).
+ * When capToAvailable is true (purchase creation), caps allocation to available advance without erroring.
+ */
+export const buildAdvanceSettlementEntries = async ({
+  vendor,
+  amount,
+  settleDate = new Date(),
+  referenceNo = '',
+  notes = '',
+  recordedBy = null,
+  defaultLabel = 'Adjusted from Supplier Advance',
+  capToAvailable = false
+}) => {
+  const requested = Math.max(0, Math.round((Number(amount) || 0) * 100) / 100);
+  if (!vendor || requested <= 0) {
+    return { entries: [], appliedAmount: 0, availableAdvance: 0, remainingAdvance: 0 };
+  }
+
+  const regex = buildExactVendorNameRegex(vendor.name);
+  const [payments, jobs, supplierCredits, expensesRaw] = await Promise.all([
+    SupplierPayment.find({ vendor: vendor._id }).sort({ date: 1, createdAt: 1 }).lean(),
+    FabricationJob.find(
+      { $or: [{ 'purchasesAndExpenses.vendor': vendor._id }, { 'purchasesAndExpenses.vendorName': regex }] },
+      { purchasesAndExpenses: 1 }
+    ).lean(),
+    SupplierCredit.find({ vendor: vendor._id }).lean(),
+    Expense.find({
+      paidTo: regex,
+      'syncSource.fabricationItemId': null,
+      $or: [{ paymentMode: /credit/i }, { status: 'PENDING' }, { 'creditPayments.0': { $exists: true } }]
+    }).lean()
+  ]);
+
+  const pools = getVendorAdvancePools({
+    vendors: [vendor],
+    payments,
+    jobs,
+    supplierCredits,
+    expenses: expensesRaw.filter(isStandaloneCreditExpense)
+  });
+
+  const pool = pools[String(vendor._id)] || { availableAdvance: 0, chunks: [] };
+  const availableAdvance = Math.round((pool.availableAdvance || 0) * 100) / 100;
+
+  if (!capToAvailable && availableAdvance + 0.001 < requested) {
+    return {
+      error: `Insufficient supplier advance balance. Available advance is ₹${availableAdvance.toLocaleString('en-IN')}.`
+    };
+  }
+
+  const targetApply = capToAvailable ? Math.min(requested, availableAdvance) : requested;
+  let toApply = Math.round(targetApply * 100) / 100;
+  let appliedAmount = 0;
+  const entries = [];
+
+  for (const { sp, remaining } of pool.chunks) {
+    if (toApply <= 0) break;
+    const chunkAmt = Math.min(remaining, toApply);
+    if (chunkAmt <= 0) continue;
+
+    const roundedChunk = Math.round(chunkAmt * 100) / 100;
+    entries.push({
+      date: settleDate,
+      amount: roundedChunk,
+      paymentMode: sp.paymentMode || 'Bank Transfer',
+      referenceNo: referenceNo || sp.referenceNo || 'ADV-ADJ',
+      notes: notes ? `[Advance Adjusted] ${notes}` : defaultLabel,
+      supplierPaymentId: sp._id,
+      recordedBy
+    });
+    appliedAmount = Math.round((appliedAmount + roundedChunk) * 100) / 100;
+    toApply = Math.round((toApply - roundedChunk) * 100) / 100;
+  }
+
+  return {
+    entries,
+    appliedAmount,
+    availableAdvance,
+    remainingAdvance: Math.max(0, Math.round((availableAdvance - appliedAmount) * 100) / 100)
+  };
+};
+
+/**
+ * Shared purchase-time advance settlement helper for both Workspace and Accounts purchases.
+ * Deducts up to min(totalAmount, requestedAdvance || totalAmount) from vendor's FIFO advance pool
+ * and creates a balance SupplierPayment only when a non-credit remainder is paid immediately.
+ */
+export const allocatePurchaseAdvanceAndBalance = async ({
+  vendor,
+  totalAmount,
+  useAdvance = false,
+  requestedAdvance = null,
+  paymentMode = 'Cash',
+  settleDate = new Date(),
+  referenceNo = '',
+  fabricationJobId = null,
+  notes = '',
+  recordedBy = null
+}) => {
+  const billAmount = Math.round((Number(totalAmount) || 0) * 100) / 100;
+  if (!useAdvance || !vendor || billAmount <= 0) {
+    return { appliedAdvance: 0, balanceDue: billAmount, remainingAdvance: 0, paymentEntries: [] };
+  }
+
+  const maxTarget = (requestedAdvance !== undefined && requestedAdvance !== null && requestedAdvance !== '')
+    ? Math.min(billAmount, Math.max(0, Number(requestedAdvance) || 0))
+    : billAmount;
+
+  if (maxTarget <= 0) {
+    return { appliedAdvance: 0, balanceDue: billAmount, remainingAdvance: 0, paymentEntries: [] };
+  }
+
+  const advResult = await buildAdvanceSettlementEntries({
+    vendor,
+    amount: maxTarget,
+    settleDate,
+    referenceNo,
+    notes,
+    recordedBy,
+    defaultLabel: `Adjusted from Supplier Advance at purchase (₹${maxTarget})`,
+    capToAvailable: true
+  });
+
+  if (advResult.error || advResult.appliedAmount <= 0) {
+    return { appliedAdvance: 0, balanceDue: billAmount, remainingAdvance: advResult.availableAdvance || 0, paymentEntries: [] };
+  }
+
+  const appliedAdvance = advResult.appliedAmount;
+  const balanceDue = Math.max(0, Math.round((billAmount - appliedAdvance) * 100) / 100);
+  const paymentEntries = [...advResult.entries];
+  const cleanMode = normalizePaymentMode(paymentMode);
+
+  if (balanceDue > 0 && !/credit/i.test(paymentMode || '')) {
+    const balanceSp = await SupplierPayment.create({
+      vendor: vendor._id,
+      vendorName: vendor.name,
+      date: settleDate,
+      amount: balanceDue,
+      paymentMode: cleanMode,
+      paymentType: 'SETTLEMENT',
+      referenceNo: referenceNo ? String(referenceNo).trim() : '',
+      fabricationJobId: fabricationJobId || null,
+      notes: notes ? `${String(notes).trim()} (Balance after Advance)` : `Balance paid on purchase (${cleanMode})`,
+      recordedBy
+    });
+
+    paymentEntries.push({
+      date: settleDate,
+      amount: balanceDue,
+      paymentMode: cleanMode,
+      referenceNo: balanceSp.referenceNo || '',
+      notes: balanceSp.notes,
+      supplierPaymentId: balanceSp._id,
+      recordedBy
+    });
+  }
+
+  return {
+    appliedAdvance,
+    balanceDue,
+    remainingAdvance: advResult.remainingAdvance,
+    paymentEntries
+  };
 };

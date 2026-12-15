@@ -125,14 +125,33 @@ const SuppliersLedgerTab = () => {
     return vendorName === targetVendorName || (targetVendorName && vendorName.includes(targetVendorName));
   });
 
+  const getPurchasePaidAndDue = (p) => {
+    const billedAmt = Number(p.amount || p.totalAmount) || 0;
+    const st = String(p.status || '').toUpperCase();
+    let paidAmt = 0;
+    if (st === 'APPROVED' || st === 'PAID') {
+      paidAmt = billedAmt;
+    } else if (typeof p.creditSettledAmount === 'number') {
+      paidAmt = Math.min(billedAmt, Math.max(0, p.creditSettledAmount));
+    } else if (Array.isArray(p.creditPayments) && p.creditPayments.length > 0) {
+      const paidLogs = p.creditPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0);
+      paidAmt = Math.min(billedAmt, Math.max(0, paidLogs));
+    } else if (st === 'PARTIAL' || st === 'PARTIALLY_PAID') {
+      paidAmt = Math.min(billedAmt, Math.max(0, Number(p.paidAmount || 0)));
+    }
+    const balDue = Math.max(0, Math.round((billedAmt - paidAmt) * 100) / 100);
+    const derivedStatus = (st === 'APPROVED' || st === 'PAID' || (paidAmt > 0 && balDue <= 0))
+      ? 'APPROVED'
+      : (paidAmt > 0 || st === 'PARTIAL' || st === 'PARTIALLY_PAID' ? 'PARTIAL' : 'PENDING');
+    return { billedAmt, paidAmt, balDue, derivedStatus };
+  };
+
   // Apply Search, Status & Date Filters
   const filteredPurchases = supplierPurchases.filter(p => {
     // Status Filter
     if (statusFilter !== 'ALL') {
-      const st = String(p.status || '').toUpperCase();
-      if (statusFilter === 'APPROVED' && st !== 'APPROVED' && st !== 'PAID') return false;
-      if (statusFilter === 'PARTIAL' && st !== 'PARTIAL' && st !== 'PARTIALLY_PAID') return false;
-      if (statusFilter === 'PENDING' && st !== 'PENDING' && st !== 'UNPAID') return false;
+      const { derivedStatus } = getPurchasePaidAndDue(p);
+      if (derivedStatus !== statusFilter) return false;
     }
 
     // Date Range
@@ -161,22 +180,7 @@ const SuppliersLedgerTab = () => {
   // Calculate Ledger Financial Summaries
   const totalBilled = filteredPurchases.reduce((sum, p) => sum + (Number(p.amount || p.totalAmount) || 0), 0);
   
-  const totalPaid = filteredPurchases.reduce((sum, p) => {
-    const totalAmt = Number(p.amount || p.totalAmount) || 0;
-    const st = String(p.status || '').toUpperCase();
-    if (st === 'APPROVED' || st === 'PAID') return sum + totalAmt;
-    if (typeof p.creditSettledAmount === 'number') {
-      return sum + Math.min(totalAmt, Math.max(0, p.creditSettledAmount));
-    }
-    if (Array.isArray(p.creditPayments) && p.creditPayments.length > 0) {
-      const paidLogs = p.creditPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0);
-      return sum + Math.min(totalAmt, Math.max(0, paidLogs));
-    }
-    if (st === 'PARTIAL' || st === 'PARTIALLY_PAID') {
-      return sum + Number(p.paidAmount || 0);
-    }
-    return sum;
-  }, 0);
+  const totalPaid = filteredPurchases.reduce((sum, p) => sum + getPurchasePaidAndDue(p).paidAmt, 0);
 
   const totalOutstandingDue = Math.max(0, totalBilled - totalPaid);
 
@@ -426,15 +430,7 @@ const SuppliersLedgerTab = () => {
                 </tr>
               ) : (
                 filteredPurchases.map((p) => {
-                  const billedAmt = Number(p.amount || p.totalAmount) || 0;
-                  const st = String(p.status || '').toUpperCase();
-                  let paidAmt = 0;
-                  if (st === 'APPROVED' || st === 'PAID') {
-                    paidAmt = billedAmt;
-                  } else if (st === 'PARTIAL' || st === 'PARTIALLY_PAID') {
-                    paidAmt = Number(p.paidAmount || Math.round(billedAmt / 2));
-                  }
-                  const balDue = Math.max(0, billedAmt - paidAmt);
+                  const { billedAmt, paidAmt, balDue, derivedStatus } = getPurchasePaidAndDue(p);
 
                   return (
                     <tr key={p._id || p.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-950/40 transition">
@@ -455,13 +451,13 @@ const SuppliersLedgerTab = () => {
                       </td>
                       <td className="py-3 px-3 text-center">
                         <span className={`px-2 py-0.5 rounded text-[10px] font-black uppercase tracking-wider ${
-                          st === 'APPROVED' || st === 'PAID'
+                          derivedStatus === 'APPROVED'
                             ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300'
-                            : st === 'PARTIAL' || st === 'PARTIALLY_PAID'
+                            : derivedStatus === 'PARTIAL'
                             ? 'bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300'
                             : 'bg-rose-100 text-rose-700 dark:bg-rose-950/60 dark:text-rose-300'
                         }`}>
-                          {st === 'APPROVED' ? 'PAID' : (st === 'PARTIAL' ? 'PARTIAL' : (st === 'PENDING' ? 'UNPAID' : st))}
+                          {derivedStatus === 'APPROVED' ? 'PAID' : (derivedStatus === 'PARTIAL' ? 'PARTIAL' : 'UNPAID')}
                         </span>
                       </td>
                       <td className="py-3 px-3 text-right font-mono font-bold text-slate-900 dark:text-white">

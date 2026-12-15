@@ -13,6 +13,7 @@ import {
   Wallet, 
   ShieldCheck,
   TrendingUp,
+  BarChart3,
   X,
   LogOut,
   ChevronLeft,
@@ -128,6 +129,7 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
   const showAdditionalIncome = isSuper || hasPerm('Additional Income', '/additional-income') || hasPerm('Income', '/additional-income') || hasPerm('Accounts', '/accounts') || !userPermissions || userPermissions.length === 0;
   const showAccounts = isSuper || visibleAccountsSubItems.length > 0 || hasPerm('Accounts', '/accounts');
   const showMonthlyPnL = isSuper || hasPerm('Monthly P&L', '/monthly-pnl') || hasPerm('Monthly Profit & Loss', '/monthly-pnl') || hasPerm('Profit and Loss', '/accounts/reports') || hasPerm('Accounts', '/accounts') || !userPermissions || userPermissions.length === 0;
+  const showCurrentPnL = isSuper || hasPerm('Current PnL', '/current-pnl') || hasPerm('Current P&L', '/current-pnl') || hasPerm('Monthly P&L', '/monthly-pnl') || hasPerm('Profit and Loss', '/accounts/reports') || hasPerm('Accounts', '/accounts') || !userPermissions || userPermissions.length === 0;
   const showShare = isSuper || hasPerm('Share', '/accounts/share') || hasPerm('Share', '/share') || hasPerm('Partner Share', '/accounts/share');
   const showPermissions = isSuper || hasPerm('Sidebar Permissions', '/sidebar-permissions');
 
@@ -393,6 +395,22 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
             >
               <Coins size={20} className="shrink-0" />
               {!isCollapsed && <span className="truncate">Additional Income</span>}
+            </Link>
+          )}
+
+          {/* Current Profit & Loss (Live Consolidated P&L) */}
+          {showCurrentPnL && (
+            <Link
+              to="/current-pnl"
+              className={`flex items-center gap-3.5 px-4 py-3.5 rounded-xl text-base font-semibold transition-all ${
+                activePath === '/current-pnl'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-700 hover:bg-slate-100 hover:text-slate-900'
+              }`}
+              title={isCollapsed ? 'Current PnL' : undefined}
+            >
+              <BarChart3 size={20} className="shrink-0" />
+              {!isCollapsed && <span className="truncate">Current PnL</span>}
             </Link>
           )}
 
@@ -689,6 +707,22 @@ const Sidebar = ({ isCollapsed, setIsCollapsed, isMobileOpen, setIsMobileOpen })
             >
               <Coins size={20} className="shrink-0" />
               <span>Additional Income</span>
+            </Link>
+          )}
+
+          {/* Current Profit & Loss (Mobile) */}
+          {showCurrentPnL && (
+            <Link
+              to="/current-pnl"
+              onClick={() => setIsMobileOpen(false)}
+              className={`flex items-center gap-3.5 px-4 py-3.5 rounded-xl text-base font-semibold transition-all ${
+                activePath === '/current-pnl'
+                  ? 'bg-indigo-600 text-white shadow-sm'
+                  : 'text-slate-700 hover:bg-slate-100'
+              }`}
+            >
+              <BarChart3 size={20} className="shrink-0" />
+              <span>Current PnL</span>
             </Link>
           )}
 

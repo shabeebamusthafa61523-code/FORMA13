@@ -139,11 +139,33 @@ const PurchaseTab = () => {
     gstRate: '0',
     paymentStatus: 'Paid',
     paymentMethod: 'Bank Transfer',
+    paidNowAmount: '',
+    useAdvance: true,
+    advanceAmount: '',
     remarks: ''
   });
 
+  const matchedVendor = vendors.find(
+    v => String(v.name || '').trim().toLowerCase() === String(formData.vendorName || '').trim().toLowerCase()
+  );
+  const selectedVendorAdvance = Number(matchedVendor?.availableAdvance || 0);
+  const computedBillTotal = (() => {
+    const base = parseFloat(formData.amount) || 0;
+    const gst = (base * (parseFloat(formData.gstRate) || 0)) / 100;
+    return Math.round((base + gst) * 100) / 100;
+  })();
+  const effectivePurchaseAdvance = (() => {
+    if (!formData.useAdvance || selectedVendorAdvance <= 0 || computedBillTotal <= 0) return 0;
+    const maxCap = Math.min(computedBillTotal, selectedVendorAdvance);
+    if (formData.advanceAmount !== '' && formData.advanceAmount !== null && formData.advanceAmount !== undefined) {
+      return Math.min(maxCap, Math.max(0, parseFloat(formData.advanceAmount) || 0));
+    }
+    return Math.round(maxCap * 100) / 100;
+  })();
+
   const isPendingCredit = (p) => {
-    return p.status === 'PENDING' || p.status === 'Pending' || (p.paymentMode === 'Credit/Pay Later' && p.status !== 'APPROVED');
+    const st = String(p.status || '').toUpperCase();
+    return st === 'PENDING' || st === 'PARTIAL' || st === 'PARTIALLY_PAID' || (p.paymentMode === 'Credit/Pay Later' && st !== 'APPROVED' && st !== 'PAID');
   };
 
   const fetchPurchasesData = async () => {
@@ -186,6 +208,7 @@ const PurchaseTab = () => {
     const gstAmt = (amt * gstPct) / 100;
     const totalAmt = amt + gstAmt;
 
+    const shouldUseAdvance = selectedVendorAdvance > 0 && Boolean(formData.useAdvance);
     const newPurchaseEntry = {
       _id: `pur_${Date.now()}`,
       billNo: formData.billNo || `PO-PUR-${Math.floor(1000 + Math.random() * 9000)}`,
@@ -196,6 +219,11 @@ const PurchaseTab = () => {
       date: formData.purchaseDate,
       amount: totalAmt,
       paymentMode: formData.paymentMethod,
+      paidNowAmount: formData.paymentStatus === 'Partially Paid' && formData.paymentMethod !== 'Credit/Pay Later'
+        ? Math.max(0, parseFloat(formData.paidNowAmount) || 0)
+        : 0,
+      useAdvance: shouldUseAdvance,
+      advanceAmount: shouldUseAdvance && formData.advanceAmount !== '' ? Number(formData.advanceAmount) : null,
       status: formData.paymentStatus === 'Paid' ? 'APPROVED' : (formData.paymentStatus === 'Partially Paid' ? 'PARTIAL' : 'PENDING'),
       remarks: formData.remarks.trim()
     };
@@ -212,7 +240,7 @@ const PurchaseTab = () => {
         const updated = [createdItem, ...purchases.filter(p => p._id !== createdItem._id)];
         setPurchases(updated);
         localStorage.setItem('crm_purchase_records', JSON.stringify(updated));
-        showToast('Purchase record added successfully!', 'success');
+        showToast(data.message || 'Purchase record added successfully!', 'success');
       } else {
         const updated = [newPurchaseEntry, ...purchases];
         setPurchases(updated);
@@ -233,12 +261,16 @@ const PurchaseTab = () => {
       itemName: '',
       purchaseDate: new Date().toISOString().split('T')[0],
       amount: '',
-      gstRate: '18',
+      gstRate: '0',
       paymentStatus: 'Paid',
       paymentMethod: 'Bank Transfer',
+      paidNowAmount: '',
+      useAdvance: true,
+      advanceAmount: '',
       remarks: ''
     });
     fetchPurchasesData();
+    fetchVendorsList();
   };
 
   const [deleteConfirm, setDeleteConfirm] = useState({ isOpen: false, id: null });
@@ -262,6 +294,7 @@ const PurchaseTab = () => {
     localStorage.setItem('crm_purchase_records', JSON.stringify(updated));
     showToast('Purchase entry deleted successfully.', 'success');
     fetchPurchasesData();
+    fetchVendorsList();
   };
 
   // Filtered purchases
@@ -270,8 +303,14 @@ const PurchaseTab = () => {
       (p.paidTo || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
       (p.description || '').toLowerCase().includes(searchQuery.toLowerCase()) ||
       (p.billNo || '').toLowerCase().includes(searchQuery.toLowerCase());
-    const isPending = p.status === 'PENDING' || p.status === 'Pending' || (p.paymentMode === 'Credit/Pay Later' && p.status !== 'APPROVED');
-    const computedStatus = isPending ? 'PENDING' : 'PAID';
+    const isPending = isPendingCredit(p);
+    const remDue = getRemainingCreditDue(p);
+    const settledAmt = typeof p.creditSettledAmount === 'number'
+      ? p.creditSettledAmount
+      : (Array.isArray(p.creditPayments) ? p.creditPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0) : 0);
+    const computedStatus = (!isPending || remDue <= 0)
+      ? 'PAID'
+      : (settledAmt > 0 ? 'PARTIALLY PAID' : 'PENDING');
     const matchesStatus = statusFilter === 'ALL' || computedStatus === statusFilter.toUpperCase();
     return matchesSearch && matchesStatus;
   });
@@ -283,6 +322,10 @@ const PurchaseTab = () => {
     const total = Number(p.amount || p.totalAmount) || 0;
     if (typeof p.creditSettledAmount === 'number') {
       return Math.max(0, Math.round((total - p.creditSettledAmount) * 100) / 100);
+    }
+    if (Array.isArray(p.creditPayments) && p.creditPayments.length > 0) {
+      const paidLogs = p.creditPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0);
+      return Math.max(0, Math.round((total - paidLogs) * 100) / 100);
     }
     return total;
   };
@@ -634,6 +677,7 @@ const PurchaseTab = () => {
                     setFormData(prev => ({
                       ...prev,
                       paymentStatus: nextStatus,
+                      paidNowAmount: nextStatus === 'Partially Paid' ? prev.paidNowAmount : '',
                       paymentMethod: nextStatus === 'Pending' ? 'Credit/Pay Later' : (prev.paymentMethod === 'Credit/Pay Later' ? 'Bank Transfer' : prev.paymentMethod)
                     }));
                   }}
@@ -653,6 +697,7 @@ const PurchaseTab = () => {
                     setFormData(prev => ({
                       ...prev,
                       paymentMethod: nextMethod,
+                      paidNowAmount: nextMethod === 'Credit/Pay Later' ? '' : prev.paidNowAmount,
                       paymentStatus: nextMethod === 'Credit/Pay Later' ? 'Pending' : prev.paymentStatus
                     }));
                   }}
@@ -666,6 +711,75 @@ const PurchaseTab = () => {
                 </select>
               </div>
             </div>
+
+            {formData.paymentStatus === 'Partially Paid' && formData.paymentMethod !== 'Credit/Pay Later' && (() => {
+              const remAfterAdv = Math.max(0, Math.round((computedBillTotal - effectivePurchaseAdvance) * 100) / 100);
+              const paidNowVal = Math.min(remAfterAdv, Math.max(0, parseFloat(formData.paidNowAmount) || 0));
+              const creditDueAfter = Math.max(0, Math.round((remAfterAdv - paidNowVal) * 100) / 100);
+              return (
+                <div className="p-3 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50/70 dark:bg-amber-950/30 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <div className="flex items-center gap-2">
+                    <span className="font-bold text-amber-900 dark:text-amber-200">
+                      Paid Now via {formData.paymentMethod} (₹):
+                    </span>
+                    <input
+                      type="number"
+                      min="0"
+                      max={remAfterAdv}
+                      step="0.01"
+                      placeholder="0"
+                      value={formData.paidNowAmount}
+                      onChange={(e) => setFormData(prev => ({ ...prev, paidNowAmount: e.target.value }))}
+                      className="w-28 px-2.5 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-bold text-right font-mono"
+                    />
+                  </div>
+                  <span className="font-bold text-rose-600 dark:text-rose-400 font-mono">
+                    Remaining Credit Due: ₹{creditDueAfter.toLocaleString('en-IN')}
+                  </span>
+                </div>
+              );
+            })()}
+
+            {selectedVendorAdvance > 0 && (
+              <div className="p-3 rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/80 dark:bg-sky-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                <label className="flex items-center gap-2 cursor-pointer font-semibold text-sky-900 dark:text-sky-200">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(formData.useAdvance)}
+                    onChange={(e) => setFormData(prev => ({ ...prev, useAdvance: e.target.checked, advanceAmount: '' }))}
+                    className="rounded border-sky-400 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                  />
+                  <span>
+                    Deduct from <strong>{formData.vendorName}</strong> Available Advance (<strong>₹{selectedVendorAdvance.toLocaleString('en-IN')}</strong>)
+                  </span>
+                </label>
+                {formData.useAdvance && (
+                  <div className="flex items-center flex-wrap gap-3">
+                    <div className="flex items-center gap-1.5">
+                      <span className="font-semibold text-sky-800 dark:text-sky-300">Use Advance (₹):</span>
+                      <input
+                        type="number"
+                        min="0"
+                        max={Math.min(computedBillTotal || 0, selectedVendorAdvance)}
+                        step="0.01"
+                        placeholder={String(Math.min(computedBillTotal || 0, selectedVendorAdvance))}
+                        value={formData.advanceAmount}
+                        onChange={(e) => setFormData(prev => ({ ...prev, advanceAmount: e.target.value }))}
+                        className="w-24 px-2 py-1 rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-bold text-right font-mono"
+                      />
+                    </div>
+                    <span className="font-bold text-emerald-700 dark:text-emerald-400">
+                      {(formData.paymentMethod === 'Credit/Pay Later' || formData.paymentStatus === 'Pending')
+                        ? `Remaining Credit Due: ₹${Math.max(0, computedBillTotal - effectivePurchaseAdvance).toLocaleString('en-IN')}`
+                        : formData.paymentStatus === 'Partially Paid'
+                          ? `Remaining After Advance: ₹${Math.max(0, computedBillTotal - effectivePurchaseAdvance).toLocaleString('en-IN')}`
+                          : `Balance (${formData.paymentMethod}): ₹${Math.max(0, computedBillTotal - effectivePurchaseAdvance).toLocaleString('en-IN')}`
+                      }
+                    </span>
+                  </div>
+                )}
+              </div>
+            )}
 
             <div>
               <label className="block font-extrabold text-slate-500 mb-1">Remarks / Notes</label>
@@ -792,6 +906,17 @@ const PurchaseTab = () => {
                         <td className="py-3 px-3">
                           {(() => {
                             const isPending = p.status === 'PENDING' || p.status === 'Pending' || (p.paymentMode === 'Credit/Pay Later' && p.status !== 'APPROVED');
+                            const remDue = getRemainingCreditDue(p);
+                            const settledAmt = Number(p.creditSettledAmount || 0);
+                            const hasAdvanceAdj = Array.isArray(p.creditPayments) && p.creditPayments.some(cp => String(cp.notes || '').includes('Advance'));
+                            if (isPending && settledAmt > 0 && remDue > 0) {
+                              return (
+                                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black uppercase bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300/40">
+                                  <Clock size={10} />
+                                  <span>PARTIAL (DUE ₹{remDue.toLocaleString('en-IN')})</span>
+                                </span>
+                              );
+                            }
                             return isPending ? (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black uppercase bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300/40">
                                 <Clock size={10} />
@@ -800,7 +925,11 @@ const PurchaseTab = () => {
                             ) : (
                               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[10px] font-black uppercase bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-300/40">
                                 <CheckCircle2 size={10} />
-                                <span>PAID ({p.paymentMode || 'DIRECT'})</span>
+                                <span>
+                                  {p.paymentMode === 'Credit/Pay Later'
+                                    ? (hasAdvanceAdj ? 'SETTLED (ADVANCE)' : 'SETTLED')
+                                    : `PAID (${p.paymentMode || 'DIRECT'})`}
+                                </span>
                               </span>
                             );
                           })()}
