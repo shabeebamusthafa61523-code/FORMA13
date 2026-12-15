@@ -108,6 +108,16 @@ export const deleteDailyWage = async (jobId, wageId) => {
   return response.data;
 };
 
+export const settleJobWageCredit = async (jobId, wageId, settlementData) => {
+  const response = await axios.post(`${getBaseUrl()}/jobs/${jobId}/wages/${wageId}/settle`, settlementData, getAuthHeaders());
+  return response.data;
+};
+
+export const deleteWagePaymentLog = async (jobId, wageId, paymentId) => {
+  const response = await axios.delete(`${getBaseUrl()}/jobs/${jobId}/wages/${wageId}/payments/${paymentId}`, getAuthHeaders());
+  return response.data;
+};
+
 export const getPendingEmployeeAdvance = async ({ employeeId, employeeName, excludeDailyWageId } = {}) => {
   const host = import.meta.env.VITE_API_URL || '/api';
   const accountsBase = `${host.replace(/\/+$/, '')}/v1/accounts`;

@@ -28,7 +28,12 @@ import {
   getUnsettledPurchaseCreditAmount,
   getCashPurchaseOutflow,
   getSupplierCreditSettledOutflow,
-  aggregateVendorCreditBalances
+  aggregateVendorCreditBalances,
+  buildAdvanceSettlementEntries,
+  allocatePurchaseAdvanceAndBalance,
+  recalculateWageCreditSettlement,
+  syncWageToSalaryAndExpense,
+  syncAccountsSalaryUpdateToFabrication
 } from '../services/fabricationAccountsSync.service.js';
 import mongoose from 'mongoose';
 import crypto from 'crypto';
@@ -450,19 +455,24 @@ export const createExpense = async (req, res) => {
     const isSalary = resolvedCategoryName.toLowerCase() === 'salary';
     const isPur = isPurchase === true || resolvedCategoryName.toLowerCase().includes('purchase') || resolvedCategoryName.toLowerCase().includes('inventory') || resolvedCategoryName.toLowerCase().includes('vendor');
     const requestedStatus = String(req.body.status || '').toUpperCase();
-    const isRequestedPending = requestedStatus === 'PENDING' || requestedStatus === 'PARTIAL' || /credit/i.test(paymentMode || '');
+    const useAdvance = Boolean(req.body.useAdvance);
+    const requestedAdvanceAmount = req.body.advanceAmount ?? null;
+    const isPartialRequested = requestedStatus === 'PARTIAL' || requestedStatus === 'PARTIALLY_PAID';
+    const isRequestedPending = requestedStatus === 'PENDING' || isPartialRequested || /credit/i.test(paymentMode || '');
     const resolvedPaymentMode = (isPur && requestedStatus === 'PENDING' && !/credit/i.test(paymentMode || ''))
       ? 'Credit/Pay Later'
       : normalizePaymentMode(paymentMode);
     const resolvedStatus = isRequestedPending ? 'PENDING' : 'APPROVED';
     const cleanPaidTo = paidTo ? paidTo.trim() : '';
+    const expenseDate = date ? new Date(date) : new Date();
 
-    if (cleanPaidTo && (resolvedStatus === 'PENDING' || /credit/i.test(resolvedPaymentMode))) {
-      try {
-        const exactVendorRegex = buildExactVendorNameRegex(cleanPaidTo);
-        const existingVendor = await Vendor.findOne({ name: exactVendorRegex });
-        if (!existingVendor) {
-          await Vendor.create({
+    let vendorDoc = null;
+    if (cleanPaidTo) {
+      const exactVendorRegex = buildExactVendorNameRegex(cleanPaidTo);
+      vendorDoc = await Vendor.findOne({ name: exactVendorRegex });
+      if (!vendorDoc && (resolvedStatus === 'PENDING' || /credit/i.test(resolvedPaymentMode))) {
+        try {
+          vendorDoc = await Vendor.create({
             name: cleanPaidTo,
             isActive: true,
             openingBalance: 0,
@@ -470,19 +480,71 @@ export const createExpense = async (req, res) => {
             paymentTermsDays: 30,
             createdBy: req.user?._id || null
           });
+        } catch (vErr) {
+          console.warn('[createExpense] ensureVendor error:', vErr.message);
         }
-      } catch (vErr) {
-        console.warn('[createExpense] ensureVendor error:', vErr.message);
       }
     }
 
-    const expense = await Expense.create({
-      date: date ? new Date(date) : new Date(),
+    const billTotalAmt = parseFloat(totalAmount || expAmount);
+    const advAlloc = (isPur && useAdvance && vendorDoc)
+      ? await allocatePurchaseAdvanceAndBalance({
+          vendor: vendorDoc,
+          totalAmount: billTotalAmt,
+          useAdvance: true,
+          requestedAdvance: requestedAdvanceAmount,
+          paymentMode: isPartialRequested ? 'Credit/Pay Later' : resolvedPaymentMode,
+          settleDate: expenseDate,
+          referenceNo: req.body.billNo || '',
+          notes: description ? description.trim() : '',
+          recordedBy: req.user?.id || req.user?._id || null
+        })
+      : { appliedAdvance: 0, paymentEntries: [] };
+
+    const initialCreditPayments = [...(advAlloc.paymentEntries || [])];
+    const requestedPaidNow = (isPur && isPartialRequested && !/credit/i.test(resolvedPaymentMode))
+      ? Math.max(0, Math.round((Number(req.body.paidNowAmount) || 0) * 100) / 100)
+      : 0;
+    const remainingAfterAdv = Math.max(0, Math.round((billTotalAmt - (advAlloc.appliedAdvance || 0)) * 100) / 100);
+    const paidNowAmt = Math.min(remainingAfterAdv, requestedPaidNow);
+
+    if (paidNowAmt > 0) {
+      let paidNowSp = null;
+      if (vendorDoc) {
+        paidNowSp = await SupplierPayment.create({
+          vendor: vendorDoc._id,
+          vendorName: vendorDoc.name,
+          date: expenseDate,
+          amount: paidNowAmt,
+          paymentMode: resolvedPaymentMode,
+          paymentType: 'SETTLEMENT',
+          referenceNo: req.body.billNo ? String(req.body.billNo).trim() : '',
+          notes: description ? `${String(description).trim()} (Paid at purchase)` : `Partial payment at purchase (${resolvedPaymentMode})`,
+          recordedBy: req.user?.id || req.user?._id || null
+        });
+      }
+      initialCreditPayments.push({
+        date: expenseDate,
+        amount: paidNowAmt,
+        paymentMode: resolvedPaymentMode,
+        referenceNo: req.body.billNo ? String(req.body.billNo).trim() : '',
+        notes: `Paid at purchase (${resolvedPaymentMode})`,
+        supplierPaymentId: paidNowSp?._id || null,
+        recordedBy: req.user?.id || req.user?._id || null
+      });
+    }
+
+    const usedAdvanceOnCreate = advAlloc.appliedAdvance > 0;
+    const hasCreditTrackOnCreate = usedAdvanceOnCreate || initialCreditPayments.length > 0 || isPartialRequested;
+    const finalPaymentMode = hasCreditTrackOnCreate ? 'Credit/Pay Later' : resolvedPaymentMode;
+
+    const expense = new Expense({
+      date: expenseDate,
       category: catObj ? catObj._id : null,
       categoryName: resolvedCategoryName,
       isPurchase: isPur,
       amount: expAmount,
-      paymentMode: resolvedPaymentMode,
+      paymentMode: finalPaymentMode,
       paidTo: cleanPaidTo,
       description: description ? description.trim() : '',
       attachment: attachmentUrl,
@@ -496,9 +558,10 @@ export const createExpense = async (req, res) => {
       cgstAmount: parseFloat(cgstAmount || 0),
       sgstAmount: parseFloat(sgstAmount || 0),
       igstAmount: parseFloat(igstAmount || 0),
-      totalAmount: parseFloat(totalAmount || expAmount),
+      totalAmount: billTotalAmt,
       status: resolvedStatus,
-      creditSettledAmount: /credit/i.test(resolvedPaymentMode) || resolvedStatus === 'PENDING' ? 0 : null,
+      creditPayments: initialCreditPayments,
+      creditSettledAmount: /credit/i.test(finalPaymentMode) || resolvedStatus === 'PENDING' ? 0 : null,
       syncSource: {
         module: req.body.module || 'General',
         fabricationJobId: null,
@@ -507,9 +570,19 @@ export const createExpense = async (req, res) => {
       }
     });
 
+    if (hasCreditTrackOnCreate) {
+      recalculateStandaloneExpenseCreditSettlement(expense);
+    }
+    await expense.save();
+
     return res.status(201).json({
       success: true,
-      message: 'Expense recorded successfully.',
+      message: usedAdvanceOnCreate
+        ? `Purchase recorded & settled ₹${advAlloc.appliedAdvance.toLocaleString('en-IN')} from Supplier Advance${paidNowAmt > 0 ? ` + ₹${paidNowAmt.toLocaleString('en-IN')} (${resolvedPaymentMode})` : ''}.`
+        : paidNowAmt > 0
+          ? `Purchase recorded with ₹${paidNowAmt.toLocaleString('en-IN')} paid now via ${resolvedPaymentMode}.`
+          : 'Expense recorded successfully.',
+      appliedAdvance: advAlloc.appliedAdvance || 0,
       data: expense
     });
   } catch (error) {
@@ -541,45 +614,95 @@ export const updateExpense = async (req, res) => {
     const isSwitchingToCredit = paymentMode && /credit/i.test(paymentMode);
     const isSwitchingOffCredit = paymentMode && !/credit/i.test(paymentMode);
 
+    let syncedFabricationWage = false;
     if (expense.syncSource?.fabricationJobId && expense.syncSource?.fabricationItemId) {
       const job = await FabricationJob.findOne({ jobId: expense.syncSource.fabricationJobId });
       if (job) {
-        const jobItem = job.purchasesAndExpenses.id(expense.syncSource.fabricationItemId);
-        if (jobItem) {
-          const willClearPayments = Boolean(
+        const wageItem = expense.type === 'Salary'
+          ? job.dailyWages.id(expense.syncSource.fabricationItemId)
+          : null;
+        if (wageItem) {
+          const willClearWagePayments = Boolean(
             paymentMode && (
               !/credit/i.test(paymentMode) ||
-              (!/credit/i.test(jobItem.paymentMode || '') && /credit/i.test(paymentMode)) ||
+              (!/credit/i.test(wageItem.paymentMode || '') && /credit/i.test(paymentMode)) ||
               req.body.revertToCredit === true
             )
           );
-          if (amount !== undefined && !willClearPayments && (/credit/i.test(jobItem.paymentMode || '') || jobItem.isCreditPurchase)) {
-            const alreadyPaid = (jobItem.payments && jobItem.payments.length > 0)
-              ? jobItem.payments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
-              : Number(jobItem.creditSettlement?.settledAmount || 0);
+          if (amount !== undefined && !willClearWagePayments && (/credit/i.test(wageItem.paymentMode || '') || wageItem.isCreditWage)) {
+            const alreadyPaid = (wageItem.payments && wageItem.payments.length > 0)
+              ? wageItem.payments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+              : Number(wageItem.creditSettlement?.settledAmount || 0);
             if (Number(amount) + 0.01 < alreadyPaid) {
               return res.status(400).json({
                 success: false,
-                message: `Expense amount (₹${Number(amount)}) cannot be less than already settled total (₹${alreadyPaid}).`
+                message: `Wage amount (₹${Number(amount)}) cannot be less than already settled total (₹${alreadyPaid}).`
               });
             }
           }
-
+          if (date) wageItem.date = new Date(date);
+          if (paidTo !== undefined) wageItem.employeeName = paidTo ? paidTo.trim() : wageItem.employeeName;
+          if (amount !== undefined) {
+            const nextNet = Math.max(0, Number(amount) || 0);
+            const advDed = Math.max(0, Number(wageItem.advanceDeducted || 0));
+            wageItem.netPayable = nextNet;
+            wageItem.totalWage = nextNet + advDed;
+          }
           if (paymentMode) {
-            const wasCredit = /credit/i.test(jobItem.paymentMode || '');
+            const wasCredit = /credit/i.test(wageItem.paymentMode || '') || Boolean(wageItem.isCreditWage);
             const isNowCredit = /credit/i.test(paymentMode);
-            jobItem.paymentMode = paymentMode;
-            jobItem.isCreditPurchase = isNowCredit;
+            wageItem.paymentMode = isNowCredit ? 'Credit/Pay Later' : normalizePaymentMode(paymentMode);
+            wageItem.isCreditWage = isNowCredit;
             if (!isNowCredit || (!wasCredit && isNowCredit) || req.body.revertToCredit === true) {
-              pendingSpCleanup = await clearPurchaseSettlementPayments(jobItem, SupplierPayment, { deferCleanup: true });
+              wageItem.payments = [];
+              wageItem.creditSettlement = undefined;
             }
           }
-          if (amount !== undefined) jobItem.amount = Number(amount);
-          if (paidTo !== undefined) jobItem.vendorName = paidTo.trim();
-          if (/credit/i.test(jobItem.paymentMode || '') && Array.isArray(jobItem.payments) && jobItem.payments.length > 0) {
-            recalculatePurchaseCreditSettlement(jobItem);
+          if ((/credit/i.test(wageItem.paymentMode || '') || wageItem.isCreditWage) && Array.isArray(wageItem.payments) && wageItem.payments.length > 0) {
+            recalculateWageCreditSettlement(wageItem);
           }
           await job.save();
+          const savedWage = job.dailyWages.id(wageItem._id);
+          await syncWageToSalaryAndExpense(job, savedWage);
+          syncedFabricationWage = true;
+        } else {
+          const jobItem = job.purchasesAndExpenses.id(expense.syncSource.fabricationItemId);
+          if (jobItem) {
+            const willClearPayments = Boolean(
+              paymentMode && (
+                !/credit/i.test(paymentMode) ||
+                (!/credit/i.test(jobItem.paymentMode || '') && /credit/i.test(paymentMode)) ||
+                req.body.revertToCredit === true
+              )
+            );
+            if (amount !== undefined && !willClearPayments && (/credit/i.test(jobItem.paymentMode || '') || jobItem.isCreditPurchase)) {
+              const alreadyPaid = (jobItem.payments && jobItem.payments.length > 0)
+                ? jobItem.payments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+                : Number(jobItem.creditSettlement?.settledAmount || 0);
+              if (Number(amount) + 0.01 < alreadyPaid) {
+                return res.status(400).json({
+                  success: false,
+                  message: `Expense amount (₹${Number(amount)}) cannot be less than already settled total (₹${alreadyPaid}).`
+                });
+              }
+            }
+
+            if (paymentMode) {
+              const wasCredit = /credit/i.test(jobItem.paymentMode || '');
+              const isNowCredit = /credit/i.test(paymentMode);
+              jobItem.paymentMode = paymentMode;
+              jobItem.isCreditPurchase = isNowCredit;
+              if (!isNowCredit || (!wasCredit && isNowCredit) || req.body.revertToCredit === true) {
+                pendingSpCleanup = await clearPurchaseSettlementPayments(jobItem, SupplierPayment, { deferCleanup: true });
+              }
+            }
+            if (amount !== undefined) jobItem.amount = Number(amount);
+            if (paidTo !== undefined) jobItem.vendorName = paidTo.trim();
+            if (/credit/i.test(jobItem.paymentMode || '') && Array.isArray(jobItem.payments) && jobItem.payments.length > 0) {
+              recalculatePurchaseCreditSettlement(jobItem);
+            }
+            await job.save();
+          }
         }
       }
     } else if (Array.isArray(expense.creditPayments) && expense.creditPayments.length > 0) {
@@ -601,6 +724,15 @@ export const updateExpense = async (req, res) => {
       } else if (isSwitchingToCredit) {
         recalculateStandaloneExpenseCreditSettlement(expense);
       }
+    }
+
+    if (syncedFabricationWage) {
+      const refreshedExpense = await Expense.findById(expense._id);
+      return res.status(200).json({
+        success: true,
+        message: 'Expense updated successfully.',
+        data: refreshedExpense || expense
+      });
     }
 
     if (date) expense.date = new Date(date);
@@ -954,7 +1086,7 @@ export const updateSalaryPayment = async (req, res) => {
       'transportAllowance', 'otherAllowance', 'otherAllowanceRemark', 'integrityAward', 'bonus',
       'totalEarnings', 'pf', 'professionalTax', 'incomeTax',
       'unpaidLeave', 'advanceSalary', 'otherDeductions', 'otherDeductionsRemark', 'totalDeductions',
-      'paidAmount', 'paymentMode', 'remarks',
+      'paidAmount', 'paymentDate', 'paymentMode', 'remarks',
       'companyName', 'companyAddressLine1', 'companyAddressLine2', 'companyAddressLine3',
       'signatoryName', 'signatoryTitle', 'customNetPay'
     ];
@@ -964,6 +1096,20 @@ export const updateSalaryPayment = async (req, res) => {
         payment[field] = req.body[field];
       }
     });
+
+    if (req.body.basicSalary !== undefined && req.body.totalEarnings === undefined) {
+      const hasAllowances =
+        Number(payment.hra || 0) > 0 ||
+        Number(payment.medicalAllowance || 0) > 0 ||
+        Number(payment.specialAllowance || 0) > 0 ||
+        Number(payment.transportAllowance || 0) > 0 ||
+        Number(payment.otherAllowance || 0) > 0 ||
+        Number(payment.integrityAward || 0) > 0 ||
+        Number(payment.bonus || 0) > 0;
+      if (!hasAllowances) {
+        payment.totalEarnings = Number(req.body.basicSalary || 0);
+      }
+    }
 
     // Recompute Net Paid Amount (Total Earnings - Total Deductions or Custom Net Pay)
     const calcEarnings = Number(payment.totalEarnings || (
@@ -975,41 +1121,56 @@ export const updateSalaryPayment = async (req, res) => {
       Number(payment.pf || 0) + Number(payment.professionalTax || 0) + Number(payment.incomeTax || 0) +
       Number(payment.unpaidLeave || 0) + Number(payment.advanceSalary || 0) + Number(payment.otherDeductions || 0)
     ));
+    const maxNetPayable = Math.max(0, calcEarnings - calcDeductions);
 
-    const finalNetPay = (payment.status === 'COMPLETED' || payment.status === 'APPROVED')
+    let finalNetPay = (payment.status === 'COMPLETED' || payment.status === 'APPROVED')
       ? (payment.customNetPay !== undefined && payment.customNetPay !== null && !isNaN(Number(payment.customNetPay))
           ? Number(payment.customNetPay)
-          : (req.body.paidAmount !== undefined ? Number(req.body.paidAmount) : Math.max(0, calcEarnings - calcDeductions)))
+          : (req.body.paidAmount !== undefined ? Number(req.body.paidAmount) : maxNetPayable))
       : (payment.status === 'PARTIALLY_PAID'
           ? (req.body.paidAmount !== undefined ? Number(req.body.paidAmount) : Number(payment.paidAmount || 0))
           : (payment.status === 'PENDING'
               ? (req.body.paidAmount !== undefined ? Number(req.body.paidAmount) : 0)
               : Number(payment.paidAmount || 0)));
 
+    if (payment.syncSource?.module === 'Fabrication') {
+      finalNetPay = Math.min(maxNetPayable, Math.max(0, finalNetPay));
+    }
+
     payment.paidAmount = finalNetPay;
     await payment.save();
 
-    // Sync linked expense entry amount and status
-    if (payment.expenseId) {
-      await Expense.findByIdAndUpdate(payment.expenseId, {
-        amount: finalNetPay,
-        totalAmount: finalNetPay,
-        paidTo: payment.employeeName,
-        paymentMode: payment.paymentMode,
-        status: payment.status,
-        description: `Employee Wage Payment for ${payment.month}${payment.remarks ? ' (' + payment.remarks.trim() + ')' : ''}`
+    if (payment.syncSource?.module === 'Fabrication' && payment.syncSource?.fabricationJobId && payment.syncSource?.fabricationItemId) {
+      await syncAccountsSalaryUpdateToFabrication(payment, {
+        actorId: req.user?.id || req.user?._id || null,
+        rawBody: req.body
       });
+      const syncedSal = await SalaryPayment.findById(payment._id);
+      return res.status(200).json({
+        success: true,
+        message: 'Salary payment record updated and synced to Fabrication Job.',
+        data: syncedSal || payment
+      });
+    }
+
+    // Sync linked expense entry amount and status
+    const syncedExpUpdate = {
+      amount: finalNetPay,
+      totalAmount: finalNetPay,
+      paidTo: payment.employeeName,
+      paymentMode: payment.paymentMode,
+      status: payment.status,
+      description: `Employee Wage Payment for ${payment.month}${payment.remarks ? ' (' + payment.remarks.trim() + ')' : ''}`
+    };
+    if (payment.paymentDate) {
+      syncedExpUpdate.date = payment.paymentDate;
+    }
+    if (payment.expenseId) {
+      await Expense.findByIdAndUpdate(payment.expenseId, syncedExpUpdate);
     } else {
       await Expense.updateMany(
         { salaryPaymentId: payment._id },
-        {
-          amount: finalNetPay,
-          totalAmount: finalNetPay,
-          paidTo: payment.employeeName,
-          paymentMode: payment.paymentMode,
-          status: payment.status,
-          description: `Employee Wage Payment for ${payment.month}${payment.remarks ? ' (' + payment.remarks.trim() + ')' : ''}`
-        }
+        syncedExpUpdate
       );
     }
 
@@ -1115,12 +1276,15 @@ export const getCashBook = async (req, res) => {
         )
       ];
       const fabJobsForCredits = fabCreditJobIds.length > 0
-        ? await FabricationJob.find({ jobId: { $in: fabCreditJobIds } }, { jobId: 1, purchasesAndExpenses: 1 }).lean()
+        ? await FabricationJob.find({ jobId: { $in: fabCreditJobIds } }, { jobId: 1, purchasesAndExpenses: 1, dailyWages: 1 }).lean()
         : [];
       const fabItemById = {};
       for (const j of fabJobsForCredits) {
         for (const item of (j.purchasesAndExpenses || [])) {
           if (item?._id) fabItemById[String(item._id)] = item;
+        }
+        for (const wage of (j.dailyWages || [])) {
+          if (wage?._id) fabItemById[String(wage._id)] = wage;
         }
       }
 
@@ -1755,7 +1919,7 @@ export const getDailyReport = async (req, res) => {
     const istToday = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata' }).format(new Date());
     const { start: startOfDay, end: endOfDay } = getISTDayBounds(date || istToday, date || istToday);
 
-    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments, advanceChunks] = await Promise.all([
+    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments, advanceChunks, creditSalarySettlements] = await Promise.all([
       Expense.find({ ...NON_REJECTED_EXPENSE_QUERY, date: { $gte: startOfDay, $lte: endOfDay } }).sort({ date: -1 }),
       Income.find({ ...ACTIVE_INCOME_QUERY, date: { $gte: startOfDay, $lte: endOfDay } }).sort({ date: -1 }),
       OpeningBalance.findOne().sort({ updatedAt: -1 }),
@@ -1771,7 +1935,12 @@ export const getDailyReport = async (req, res) => {
       FabricationJob.find({ 'wageCredits.0': { $exists: true } }, 'wageCredits').lean(),
       AdditionalIncome.find({ isDeleted: { $ne: true }, date: { $gte: startOfDay, $lte: endOfDay } }).sort({ date: -1 }).lean(),
       EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT', date: { $gte: startOfDay, $lte: endOfDay } }).lean(),
-      loadSupplierAdvanceChunks()
+      loadSupplierAdvanceChunks(),
+      Expense.find({
+        ...NON_REJECTED_EXPENSE_QUERY,
+        $or: [{ type: 'Salary' }, { categoryName: /^Salary$/i }],
+        'creditPayments.date': { $gte: startOfDay, $lte: endOfDay }
+      }).lean()
     ]);
 
     const { totalAdvance: supplierAdvanceTotal } = sumSupplierAdvanceChunksInRange(advanceChunks, startOfDay, endOfDay);
@@ -1801,7 +1970,16 @@ export const getDailyReport = async (req, res) => {
     const vendorOpeningCreditTotal = 0;
     const totalVendorCredit = directCreditTotal + vendorOpeningCreditTotal + purchaseCreditExpenses;
     const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid + supplierAdvanceTotal;
-    const rawSalaryTotal = expenses.filter(e => !isOwnerDrawing(e) && isSalary(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
+    const directSalaryExpenses = expenses
+      .filter(e => !isOwnerDrawing(e) && isSalary(e) && !/credit/i.test(e.paymentMode || '') && e.status !== 'PENDING' && !(Array.isArray(e.creditPayments) && e.creditPayments.length > 0))
+      .reduce((sum, e) => sum + (e.amount || 0), 0);
+    const creditSalaryPaidInDay = (creditSalarySettlements || []).reduce((sum, e) => (
+      sum + (e.creditPayments || []).reduce((ps, p) => {
+        const pd = new Date(p.date || e.actionAt || e.date);
+        return (pd >= startOfDay && pd <= endOfDay) ? ps + (Number(p.amount) || 0) : ps;
+      }, 0)
+    ), 0);
+    const rawSalaryTotal = Math.round((directSalaryExpenses + creditSalaryPaidInDay) * 100) / 100;
     const dailyWageCreditTotal = (jobsWithCredits || []).reduce((sum, j) => {
       const dayCredits = (j.wageCredits || []).filter(wc => {
         const d = new Date(wc.date || wc.createdAt);
@@ -1875,7 +2053,7 @@ export const getMonthlyReport = async (req, res) => {
     const startOfMonth = new Date(targetYear, targetMonth - 1, 1);
     const endOfMonth = new Date(targetYear, targetMonth, 0, 23, 59, 59, 999);
 
-    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments, advanceChunks] = await Promise.all([
+    const [expenses, incomes, obRecord, allCategories, supplierCredits, jobsWithCredits, additionalIncomes, directAdvanceRepayments, advanceChunks, creditSalarySettlements] = await Promise.all([
       Expense.find({ ...NON_REJECTED_EXPENSE_QUERY, date: { $gte: startOfMonth, $lte: endOfMonth } }).sort({ date: -1 }),
       Income.find({ ...ACTIVE_INCOME_QUERY, date: { $gte: startOfMonth, $lte: endOfMonth } }).sort({ date: -1 }),
       OpeningBalance.findOne().sort({ updatedAt: -1 }),
@@ -1891,7 +2069,12 @@ export const getMonthlyReport = async (req, res) => {
       FabricationJob.find({ 'wageCredits.0': { $exists: true } }, 'wageCredits').lean(),
       AdditionalIncome.find({ isDeleted: { $ne: true }, date: { $gte: startOfMonth, $lte: endOfMonth } }).sort({ date: -1 }).lean(),
       EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT', date: { $gte: startOfMonth, $lte: endOfMonth } }).lean(),
-      loadSupplierAdvanceChunks()
+      loadSupplierAdvanceChunks(),
+      Expense.find({
+        ...NON_REJECTED_EXPENSE_QUERY,
+        $or: [{ type: 'Salary' }, { categoryName: /^Salary$/i }],
+        'creditPayments.date': { $gte: startOfMonth, $lte: endOfMonth }
+      }).lean()
     ]);
 
     const { totalAdvance: supplierAdvanceTotal } = sumSupplierAdvanceChunksInRange(advanceChunks, startOfMonth, endOfMonth);
@@ -1921,7 +2104,16 @@ export const getMonthlyReport = async (req, res) => {
     const vendorOpeningCreditTotal = 0;
     const totalVendorCredit = directCreditTotal + vendorOpeningCreditTotal + purchaseCreditExpenses;
     const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid + supplierAdvanceTotal;
-    const rawSalaryTotal = expenses.filter(e => !isOwnerDrawing(e) && isSalary(e)).reduce((sum, e) => sum + (e.amount || 0), 0);
+    const directSalaryExpenses = expenses
+      .filter(e => !isOwnerDrawing(e) && isSalary(e) && !/credit/i.test(e.paymentMode || '') && e.status !== 'PENDING' && !(Array.isArray(e.creditPayments) && e.creditPayments.length > 0))
+      .reduce((sum, e) => sum + (e.amount || 0), 0);
+    const creditSalaryPaidInMonth = (creditSalarySettlements || []).reduce((sum, e) => (
+      sum + (e.creditPayments || []).reduce((ps, p) => {
+        const pd = new Date(p.date || e.actionAt || e.date);
+        return (pd >= startOfMonth && pd <= endOfMonth) ? ps + (Number(p.amount) || 0) : ps;
+      }, 0)
+    ), 0);
+    const rawSalaryTotal = Math.round((directSalaryExpenses + creditSalaryPaidInMonth) * 100) / 100;
     const monthlyWageCreditTotal = (jobsWithCredits || []).reduce((sum, j) => {
       const monthCredits = (j.wageCredits || []).filter(wc => {
         const d = new Date(wc.date || wc.createdAt);
@@ -2103,18 +2295,42 @@ export const getMonthlyPnLSummaryList = async (req, res) => {
       if (isOwnerDrawing(e)) return;
       const date = e.date || e.createdAt;
       const key = getMonthKey(date);
-      if (!key) return;
-      const m = initMonth(key);
       const amt = Number(e.amount) || 0;
       if (isPur(e)) {
+        if (!key) return;
+        const m = initMonth(key);
         m.grossPurchases += amt;
         m.supplierCredits += getUnsettledPurchaseCreditAmount(e);
       } else if (isSalary(e)) {
-        m.salaries += amt;
+        const isCreditSal = /credit/i.test(e.paymentMode || '') || e.status === 'PENDING' || (Array.isArray(e.creditPayments) && e.creditPayments.length > 0);
+        if (isCreditSal) {
+          if (Array.isArray(e.creditPayments) && e.creditPayments.length > 0) {
+            e.creditPayments.forEach(p => {
+              const pAmt = Number(p.amount) || 0;
+              const pKey = pAmt > 0 ? getMonthKey(p.date || e.actionAt || e.date || e.createdAt) : null;
+              if (pKey) {
+                initMonth(pKey).salaries += pAmt;
+              }
+            });
+          } else if (key) {
+            const paidSal = getExpenseCreditPaidAndDue(e).paid;
+            if (paidSal > 0) initMonth(key).salaries += paidSal;
+          }
+        } else if (key && amt > 0) {
+          initMonth(key).salaries += amt;
+        }
       } else if (isSiteExpense(e)) {
-        m.siteExpenses += amt;
+        if (!key) return;
+        const paidSite = getExpenseCreditPaidAndDue(e).paid;
+        if (paidSite > 0) {
+          initMonth(key).siteExpenses += paidSite;
+        }
       } else {
-        m.generalExpenses += getExpenseCreditPaidAndDue(e).paid;
+        if (!key) return;
+        const paidGen = getExpenseCreditPaidAndDue(e).paid;
+        if (paidGen > 0) {
+          initMonth(key).generalExpenses += paidGen;
+        }
       }
     });
 
@@ -2483,8 +2699,17 @@ const computeTotalReportData = async (includeAux = false) => {
     cashSupplierAdvance;
   const cashGeneralExpenses = generalExpenses
     .reduce((sum, e) => sum + getCashPurchaseOutflow(e), 0);
+  const salaryExpBySpId = {};
+  for (const se of salaryExpenses) {
+    if (se.salaryPaymentId) salaryExpBySpId[String(se.salaryPaymentId)] = se;
+  }
+
   const cashSalaries =
     salaryPayments.reduce((sum, p) => {
+      const linkedExp = salaryExpBySpId[String(p._id)];
+      if (linkedExp && (/credit/i.test(linkedExp.paymentMode || '') || (Array.isArray(linkedExp.creditPayments) && linkedExp.creditPayments.length > 0))) {
+        return sum + getCashPurchaseOutflow(linkedExp);
+      }
       if (!isCashMode(p.paymentMode)) return sum;
       const netPaid = p.paidAmount !== undefined ? p.paidAmount : (p.customNetPay !== undefined ? p.customNetPay : p.basicSalary);
       return sum + (Number(netPaid) || 0);
@@ -2493,11 +2718,12 @@ const computeTotalReportData = async (includeAux = false) => {
       .filter(e => isCashMode(e.paymentMode))
       .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
 
-  const rawLedgerCash = Math.round(
-    ((cashPrimaryIncome + cashAdditionalIncome + cashCapital + cashAdvanceRepayment) -
-      (cashPurchases + cashGeneralExpenses + cashSalaries + cashOwnerDrawings)) * 100
-  ) / 100;
+  const totalCashInflows = cashPrimaryIncome + cashAdditionalIncome + cashCapital + cashAdvanceRepayment;
+  const cashOutflowsTotal = Math.round((cashPurchases + cashGeneralExpenses + cashSalaries + cashOwnerDrawings) * 100) / 100;
+  const rawLedgerCash = Math.round((totalCashInflows - cashOutflowsTotal) * 100) / 100;
   const rawLedgerBank = Math.round((retainedSurplus - rawLedgerCash) * 100) / 100;
+  const totalBankInflows = (totalIncome + totalCapital) - totalCashInflows;
+  const bankOutflowsTotal = Math.round((totalBankInflows - rawLedgerBank) * 100) / 100;
 
   return {
     summary: {
@@ -2534,6 +2760,8 @@ const computeTotalReportData = async (includeAux = false) => {
       retainedSurplus,
       rawLedgerCash,
       rawLedgerBank,
+      cashOutflowsTotal,
+      bankOutflowsTotal,
       closingBalance,
       trueNetPosition,
       counts: {
@@ -2566,6 +2794,336 @@ export const getTotalReport = async (req, res) => {
     });
   } catch (error) {
     console.error('getTotalReport Error:', error);
+    return res.status(500).json({ success: false, message: error.message });
+  }
+};
+
+/**
+ * Consolidated Current Profit & Loss (All-Time Accrual + Cash Basis, no monthly splitting)
+ * GET /api/v1/accounts/reports/current-pnl
+ */
+export const getCurrentPnLSummary = async (req, res) => {
+  try {
+    const [reportData, allJobs] = await Promise.all([
+      computeTotalReportData(true),
+      FabricationJob.find(
+        { jobId: { $ne: 'FAB-GLOBAL-CONFIG' } },
+        'jobId clientName status financials startDate'
+      ).sort({ jobId: -1 }).lean()
+    ]);
+    const liquid = await resolveLiquidBalances(reportData);
+    const {
+      summary = {},
+      data: expenses = [],
+      incomes = [],
+      additionalIncomes = [],
+      salaryPayments = [],
+      supplierCredits = [],
+      _aux = {}
+    } = reportData;
+
+    const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+    const isOwnerDrawing = (e) => {
+      const cat = String(e.categoryName || '').toLowerCase();
+      const desc = String(e.description || '').toLowerCase();
+      return cat.includes('owner drawing') || cat.includes('partner drawing') || desc.includes('[owner 1]') || desc.includes('[owner 2]');
+    };
+    const isPur = (e) => {
+      const cat = String(e.categoryName || '').toLowerCase();
+      return e.isPurchase || cat.includes('purchase') || cat.includes('inventory');
+    };
+    const isSalary = (e) => e.type === 'Salary' || String(e.categoryName || '').toLowerCase() === 'salary';
+    const isSiteExpense = (e) => Boolean(
+      e.syncSource?.module === 'Fabrication' ||
+      e.syncSource?.fabricationJobId ||
+      (e.description || '').startsWith('[FAB-') ||
+      (e.type === 'Expense' && e.syncSource?.isAutoSynced)
+    );
+
+    // 1. Revenue Breakdown (Accrual/Billed vs Cash Collected)
+    let billedClientSales = 0;
+    let cashIncome = 0;
+    let bankIncome = 0;
+    const invoiceStats = { total: incomes.length, paid: 0, partiallyPaid: 0, pending: 0 };
+
+    for (const inc of incomes) {
+      if (isSalesRecord(inc)) {
+        billedClientSales += Number(inc.totalAmount ?? inc.amount) || 0;
+      }
+      const st = String(inc.status || '').toLowerCase();
+      if (st === 'paid') invoiceStats.paid += 1;
+      else if (st === 'partially paid') invoiceStats.partiallyPaid += 1;
+      else invoiceStats.pending += 1;
+
+      const payments = Array.isArray(inc.payments) ? inc.payments : [];
+      if (payments.length > 0) {
+        for (const p of payments) {
+          const amt = Number(p.amount) || 0;
+          if (isCashMode(p.paymentMethod)) cashIncome += amt;
+          else bankIncome += amt;
+        }
+      } else {
+        const paidAmt = getPaidIncomeAmount(inc);
+        if (paidAmt > 0) {
+          if (isCashMode(inc.paymentMethod)) cashIncome += paidAmt;
+          else bankIncome += paidAmt;
+        }
+      }
+    }
+
+    for (const ai of additionalIncomes) {
+      const amt = Number(ai.amount) || 0;
+      if (isCashMode(ai.paymentMode)) cashIncome += amt;
+      else bankIncome += amt;
+    }
+
+    billedClientSales = round2(billedClientSales);
+    const additionalIncomeTotal = round2(summary.totalAdditionalIncome);
+    const totalBilledRevenue = round2(billedClientSales + additionalIncomeTotal);
+    const cashCollectedPrimary = round2(summary.primaryIncome);
+    const totalCashCollected = round2(summary.totalIncome);
+    const pendingReceivables = Math.max(0, round2(totalBilledRevenue - totalCashCollected));
+
+    // 2. Expense Breakdowns (Site Direct vs General Overheads vs Purchases vs Salaries vs Drawings)
+    const siteCatMap = {};
+    const generalCatMap = {};
+    const drawingsMap = {};
+    const vendorMap = {};
+
+    let siteExpensesTotal = 0;
+    let generalOverheadsTotal = 0;
+
+    const addVendorAmt = (vendorName, { bills = 0, advance = 0 } = {}) => {
+      const key = String(vendorName || 'Vendor').trim() || 'Vendor';
+      if (!vendorMap[key]) vendorMap[key] = { vendorName: key, billsAmount: 0, advanceAmount: 0, totalAmount: 0 };
+      vendorMap[key].billsAmount = round2(vendorMap[key].billsAmount + bills);
+      vendorMap[key].advanceAmount = round2(vendorMap[key].advanceAmount + advance);
+      vendorMap[key].totalAmount = round2(vendorMap[key].billsAmount + vendorMap[key].advanceAmount);
+    };
+
+    for (const e of expenses) {
+      const amt = Number(e.amount) || 0;
+      if (isOwnerDrawing(e)) {
+        const partner = String(e.paidTo || 'Owner').trim() || 'Owner';
+        if (!drawingsMap[partner]) drawingsMap[partner] = { partner, entries: 0, amount: 0 };
+        drawingsMap[partner].entries += 1;
+        drawingsMap[partner].amount = round2(drawingsMap[partner].amount + amt);
+        continue;
+      }
+      if (isPur(e)) {
+        const unsettled = getUnsettledPurchaseCreditAmount(e);
+        const netPaid = Math.max(0, round2(amt - unsettled));
+        if (netPaid > 0) addVendorAmt(e.paidTo || 'Vendor', { bills: netPaid });
+        continue;
+      }
+      if (isSalary(e)) continue;
+
+      if (isSiteExpense(e)) {
+        const paidAmt = getExpenseCreditPaidAndDue(e).paid;
+        siteExpensesTotal += paidAmt;
+        const cat = String(e.categoryName || 'Site Expense').trim();
+        if (!siteCatMap[cat]) siteCatMap[cat] = { category: cat, entries: 0, amount: 0 };
+        siteCatMap[cat].entries += 1;
+        siteCatMap[cat].amount = round2(siteCatMap[cat].amount + paidAmt);
+      } else {
+        const paidAmt = getExpenseCreditPaidAndDue(e).paid;
+        generalOverheadsTotal += paidAmt;
+        const cat = String(e.categoryName || 'General Expense').trim();
+        if (!generalCatMap[cat]) generalCatMap[cat] = { category: cat, entries: 0, amount: 0 };
+        generalCatMap[cat].entries += 1;
+        generalCatMap[cat].amount = round2(generalCatMap[cat].amount + paidAmt);
+      }
+    }
+
+    // Add settled direct SupplierCredits to vendor totals
+    const vendorNameById = Object.fromEntries((_aux.vendors || []).map(v => [String(v._id), v.name]));
+    for (const sc of supplierCredits) {
+      const info = getSupplierCreditPaidAndDue(sc);
+      if (info.paid > 0) {
+        const vName = vendorNameById[String(sc.vendor)] || 'Vendor';
+        addVendorAmt(vName, { bills: info.paid });
+      }
+    }
+
+    // Add unallocated Supplier Advances to vendor totals
+    const advPools = getVendorAdvancePools({
+      vendors: _aux.vendors || [],
+      payments: _aux.supplierPayments || [],
+      jobs: _aux.jobs || [],
+      supplierCredits,
+      expenses: (_aux.expenses || []).filter(isStandaloneCreditExpense)
+    });
+    const unallocatedAdvanceList = [];
+    for (const [vId, pool] of Object.entries(advPools || {})) {
+      if ((pool.availableAdvance || 0) > 0) {
+        const vName = vendorNameById[vId] || 'Supplier';
+        addVendorAmt(vName, { advance: pool.availableAdvance });
+        unallocatedAdvanceList.push({ vendorName: vName, amount: round2(pool.availableAdvance) });
+      }
+    }
+
+    // Group Salaries by Employee
+    const empSalaryMap = {};
+    for (const p of salaryPayments) {
+      const empName = p.employee?.name || p.employeeName || 'Staff';
+      const netPaid = Number(p.paidAmount !== undefined ? p.paidAmount : (p.customNetPay !== undefined ? p.customNetPay : p.basicSalary)) || 0;
+      if (!empSalaryMap[empName]) empSalaryMap[empName] = { employeeName: empName, entries: 0, amount: 0 };
+      empSalaryMap[empName].entries += 1;
+      empSalaryMap[empName].amount = round2(empSalaryMap[empName].amount + netPaid);
+    }
+    const unlinkedSalaryExpenses = expenses.filter(
+      e => !isOwnerDrawing(e) && isSalary(e) && !e.salaryPaymentId && e.syncSource?.module !== 'Fabrication' && e.syncSource?.module !== 'EmployeeAdvance'
+    );
+    for (const e of unlinkedSalaryExpenses) {
+      const empName = e.paidTo || 'Staff';
+      const amt = Number(e.amount) || 0;
+      if (!empSalaryMap[empName]) empSalaryMap[empName] = { employeeName: empName, entries: 0, amount: 0 };
+      empSalaryMap[empName].entries += 1;
+      empSalaryMap[empName].amount = round2(empSalaryMap[empName].amount + amt);
+    }
+
+    siteExpensesTotal = round2(siteExpensesTotal);
+    generalOverheadsTotal = round2(generalOverheadsTotal);
+
+    const netPurchases = round2(summary.purchaseTotal);
+    const netSalaries = round2(summary.salaryTotal);
+    const totalSiteDirectCosts = round2(netPurchases + netSalaries + siteExpensesTotal);
+    const totalOperatingExpenses = round2(totalSiteDirectCosts + generalOverheadsTotal);
+
+    const siteDirectProfitBilled = round2(totalBilledRevenue - totalSiteDirectCosts);
+    const siteDirectProfitCash = round2(totalCashCollected - totalSiteDirectCosts);
+    const netProfitBilled = round2(totalBilledRevenue - totalOperatingExpenses);
+    const netMarginPct = totalBilledRevenue > 0 ? round2((netProfitBilled / totalBilledRevenue) * 100) : 0;
+    const cashOperatingProfit = round2(summary.operatingNetProfit);
+    const ownerDrawingsTotal = round2(summary.ownerDrawingTotal);
+    const netRetainedBilled = round2(netProfitBilled - ownerDrawingsTotal);
+    const netRetainedCash = round2(summary.retainedSurplus);
+
+    const purchasesByVendor = Object.values(vendorMap)
+      .sort((a, b) => b.totalAmount - a.totalAmount)
+      .map(v => ({
+        ...v,
+        sharePct: netPurchases > 0 ? round2((v.totalAmount / netPurchases) * 100) : 0
+      }));
+
+    // Workspace Job Direct Costs & per-job profitability breakdown
+    let workspacePurchases = 0;
+    let workspaceWages = 0;
+    let workspaceSiteExpenses = 0;
+    let workspaceDirectCosts = 0;
+    let pendingWagePayables = 0;
+    const jobBreakdown = (allJobs || []).map(j => {
+      const f = j.financials || {};
+      const purchases = round2(f.totalPurchases);
+      const wages = round2(f.totalWages);
+      const siteExpenses = round2(f.totalExpenses);
+      const directCost = round2(f.totalDirectCost);
+      const quoted = round2(f.totalQuotation);
+      const received = round2(f.totalAmountReceived);
+      const balanceDue = round2(f.balanceDue);
+      workspacePurchases += purchases;
+      workspaceWages += wages;
+      workspaceSiteExpenses += siteExpenses;
+      workspaceDirectCosts += directCost;
+      pendingWagePayables += Number(f.totalWagePendingCredit || 0);
+      return {
+        jobId: j.jobId,
+        clientName: j.clientName || 'Client',
+        status: j.status || 'Confirmed',
+        startDate: j.startDate || null,
+        quoted,
+        received,
+        balanceDue,
+        purchases,
+        wages,
+        siteExpenses,
+        directCost,
+        billedMargin: round2(quoted - directCost),
+        cashMargin: round2(received - directCost)
+      };
+    });
+
+    workspacePurchases = round2(workspacePurchases);
+    workspaceWages = round2(workspaceWages);
+    workspaceSiteExpenses = round2(workspaceSiteExpenses);
+    workspaceDirectCosts = round2(workspaceDirectCosts);
+    const workspaceDirectGap = round2(totalSiteDirectCosts - workspaceDirectCosts);
+
+    const cashOutflowsTotal = round2(summary.cashOutflowsTotal || 0);
+    const bankOutflowsTotal = round2(summary.bankOutflowsTotal || 0);
+
+    return res.status(200).json({
+      success: true,
+      asOf: new Date().toISOString(),
+      summary: {
+        billedClientSales,
+        additionalIncomeTotal,
+        totalBilledRevenue,
+        cashCollectedPrimary,
+        totalCashCollected,
+        cashIncome: round2(cashIncome),
+        bankIncome: round2(bankIncome),
+        pendingReceivables,
+        invoiceStats,
+
+        grossPurchasesTotal: round2(summary.grossPurchaseTotal),
+        unsettledPurchaseCredit: round2(summary.purchaseCreditTotal),
+        supplierAdvanceTotal: round2(summary.supplierAdvanceTotal),
+        netPurchases,
+        pendingSupplierPayables: round2(summary.supplierCreditTotal),
+        pendingWagePayables: round2(pendingWagePayables),
+
+        grossSalaryTotal: round2(summary.grossSalaryTotal),
+        wageCreditTotal: round2(summary.wageCreditTotal),
+        directAdvanceRepaymentTotal: round2(summary.directAdvanceRepaymentTotal),
+        employeeAdvancePendingBalance: round2(summary.employeeAdvancePendingBalance),
+        netSalaries,
+
+        siteExpensesTotal,
+        generalOverheadsTotal,
+        totalSiteDirectCosts,
+        totalOperatingExpenses,
+
+        workspacePurchases,
+        workspaceWages,
+        workspaceSiteExpenses,
+        workspaceDirectCosts,
+        workspaceDirectGap,
+
+        siteDirectProfitBilled,
+        siteDirectProfitCash,
+        netProfitBilled,
+        netMarginPct,
+        cashOperatingProfit,
+        ownerDrawingsTotal,
+        netRetainedBilled,
+        netRetainedCash,
+
+        cashInHand: round2(liquid.cashAmount),
+        bankBalance: round2(liquid.bankAmount),
+        totalLiquid: round2(liquid.totalLiquid),
+        rawLedgerCash: round2(summary.rawLedgerCash),
+        rawLedgerBank: round2(summary.rawLedgerBank),
+        cashAdjustmentOffset: round2(liquid.cashAdjustmentOffset),
+        liquidPoolAdjustment: round2(liquid.liquidPoolAdjustment),
+        nonOpCashOutflow: round2(liquid.nonOpCashOutflow),
+        nonOpBankOutflow: round2(liquid.nonOpBankOutflow),
+        reconciledAt: liquid.reconciledAt || null,
+        cashOutflowsTotal,
+        bankOutflowsTotal
+      },
+      breakdowns: {
+        purchasesByVendor,
+        unallocatedAdvances: unallocatedAdvanceList,
+        salariesByEmployee: Object.values(empSalaryMap).sort((a, b) => b.amount - a.amount),
+        siteExpensesByCategory: Object.values(siteCatMap).sort((a, b) => b.amount - a.amount),
+        generalOverheadsByCategory: Object.values(generalCatMap).sort((a, b) => b.amount - a.amount),
+        drawingsByPartner: Object.values(drawingsMap).sort((a, b) => b.amount - a.amount),
+        jobBreakdown
+      }
+    });
+  } catch (error) {
+    console.error('getCurrentPnLSummary Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
 };
@@ -2608,19 +3166,23 @@ export const approveOrRejectSalaryPayment = async (req, res) => {
 
     await salaryPayment.save();
 
-    // Sync status change to synced expense record in expenses collection
-    await Expense.updateMany(
-      { $or: [{ salaryPaymentId: id }, { _id: salaryPayment.expenseId }] },
-      {
-        $set: {
-          status: action,
-          actionBy: actorId || null,
-          actionByName: actorName,
-          actionAt: new Date(),
-          rejectionReason: action === 'REJECTED' ? (rejectionReason ? rejectionReason.trim() : '') : ''
+    if (salaryPayment.syncSource?.module === 'Fabrication' && salaryPayment.syncSource?.fabricationJobId && salaryPayment.syncSource?.fabricationItemId) {
+      await syncAccountsSalaryUpdateToFabrication(salaryPayment, { actorId: actorId || null });
+    } else {
+      // Sync status change to synced expense record in expenses collection
+      await Expense.updateMany(
+        { $or: [{ salaryPaymentId: id }, { _id: salaryPayment.expenseId }] },
+        {
+          $set: {
+            status: action,
+            actionBy: actorId || null,
+            actionByName: actorName,
+            actionAt: new Date(),
+            rejectionReason: action === 'REJECTED' ? (rejectionReason ? rejectionReason.trim() : '') : ''
+          }
         }
-      }
-    );
+      );
+    }
 
     return res.status(200).json({
       success: true,
@@ -2646,7 +3208,10 @@ export const approveAllSalaryPayments = async (req, res) => {
       if (u) actorName = u.name;
     }
 
-    const pendingSalaries = await SalaryPayment.find({ status: 'PENDING' });
+    const pendingSalaries = await SalaryPayment.find({
+      status: 'PENDING',
+      paymentMode: { $ne: 'Credit/Pay Later' }
+    });
     const pendingIds = pendingSalaries.map(s => s._id);
     const approvedAt = new Date();
     let modifiedCount = 0;
@@ -4531,7 +5096,7 @@ export const getVendorPurchases = async (req, res) => {
 export const getPartnerShareSummary = async (req, res) => {
   try {
     // 1. Fetch all fabrication job orders, drawings, expenses, incomes, and salaries
-    const [jobs, drawingExpenses, allExpenses, allIncomes, salaryPayments, allSupplierCredits, allVendors, allSupplierPayments, additionalIncomes] = await Promise.all([
+    const [jobs, drawingExpenses, allExpenses, allIncomes, salaryPayments, allSupplierCredits, allVendors, allSupplierPayments, additionalIncomes, directAdvanceRepayments] = await Promise.all([
       FabricationJob.find({ jobId: { $ne: 'FAB-GLOBAL-CONFIG' } }).sort({ createdAt: -1 }),
       Expense.find({
         $or: [
@@ -4545,7 +5110,8 @@ export const getPartnerShareSummary = async (req, res) => {
       SupplierCredit.find({}).lean(),
       Vendor.find({ isActive: true }).lean(),
       SupplierPayment.find({}).lean(),
-      AdditionalIncome.find({ isDeleted: { $ne: true } }).lean()
+      AdditionalIncome.find({ isDeleted: { $ne: true } }).lean(),
+      EmployeeAdvance.find({ type: 'DIRECT_REPAYMENT' }).lean()
     ]);
 
     let totalQuotationRevenue = 0;
@@ -4619,14 +5185,18 @@ export const getPartnerShareSummary = async (req, res) => {
     const purchaseTotal = Math.max(0, expensePurchaseTotal - purchaseCreditExpenses) + directCreditStats.totalPaid + supplierAdvanceTotal;
     const generalExpenseTotal = allExpenses.filter(e => !isOwnerDrawing(e) && !isPur(e) && !isSal(e)).reduce((sum, e) => sum + getExpenseCreditPaidAndDue(e).paid, 0);
     
+    const unlinkedSalaryExpensesTotal = allExpenses
+      .filter(e => !isOwnerDrawing(e) && isSal(e) && !e.salaryPaymentId && e.syncSource?.module !== 'Fabrication' && e.syncSource?.module !== 'EmployeeAdvance')
+      .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
     const salaryPaymentsTotal = salaryPayments.reduce((sum, p) => {
       const netPaid = p.paidAmount !== undefined ? p.paidAmount : (p.customNetPay !== undefined ? p.customNetPay : p.basicSalary);
       return sum + (Number(netPaid) || 0);
     }, 0);
-    const salaryTotal = salaryPaymentsTotal > 0 ? salaryPaymentsTotal : allExpenses.filter(e => !isOwnerDrawing(e) && isSal(e)).reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+    const salaryTotal = salaryPaymentsTotal + unlinkedSalaryExpensesTotal;
 
     const totalWageCreditAll = (jobs || []).reduce((sum, j) => sum + (j.wageCredits || []).reduce((s, c) => s + (Number(c.amount) || 0), 0), 0);
-    const netSalaryTotal = Math.max(0, salaryTotal - totalWageCreditAll);
+    const directAdvanceRepaymentTotal = (directAdvanceRepayments || []).reduce((sum, adv) => sum + (Number(adv.amount) || 0), 0);
+    const netSalaryTotal = Math.max(0, salaryTotal - totalWageCreditAll - directAdvanceRepaymentTotal);
     const totalOperatingCosts = purchaseTotal + generalExpenseTotal + netSalaryTotal;
 
     const incomeCollTotal = allIncomes.reduce((sum, i) => sum + getPaidIncomeAmount(i), 0);
@@ -5560,67 +6130,6 @@ export const recordSupplierCredit = async (req, res) => {
     console.error('recordSupplierCredit Error:', error);
     return res.status(500).json({ success: false, message: error.message });
   }
-};
-
-const buildAdvanceSettlementEntries = async ({
-  vendor,
-  amount,
-  settleDate,
-  referenceNo = '',
-  notes = '',
-  recordedBy = null,
-  defaultLabel = 'Adjusted from Supplier Advance'
-}) => {
-  const regex = buildExactVendorNameRegex(vendor.name);
-  const [payments, jobs, supplierCredits, expensesRaw] = await Promise.all([
-    SupplierPayment.find({ vendor: vendor._id }).sort({ date: 1, createdAt: 1 }).lean(),
-    FabricationJob.find(
-      { $or: [{ 'purchasesAndExpenses.vendor': vendor._id }, { 'purchasesAndExpenses.vendorName': regex }] },
-      { purchasesAndExpenses: 1 }
-    ).lean(),
-    SupplierCredit.find({ vendor: vendor._id }).lean(),
-    Expense.find({
-      paidTo: regex,
-      'syncSource.fabricationItemId': null,
-      $or: [{ paymentMode: /credit/i }, { status: 'PENDING' }, { 'creditPayments.0': { $exists: true } }]
-    }).lean()
-  ]);
-
-  const pools = getVendorAdvancePools({
-    vendors: [vendor],
-    payments,
-    jobs,
-    supplierCredits,
-    expenses: expensesRaw.filter(isStandaloneCreditExpense)
-  });
-
-  const pool = pools[String(vendor._id)] || { availableAdvance: 0, chunks: [] };
-  if (pool.availableAdvance + 0.001 < amount) {
-    return {
-      error: `Insufficient supplier advance balance. Available advance is ₹${pool.availableAdvance.toLocaleString('en-IN')}.`
-    };
-  }
-
-  let toApply = amount;
-  const entries = [];
-  for (const { sp, remaining } of pool.chunks) {
-    if (toApply <= 0) break;
-    const chunkAmt = Math.min(remaining, toApply);
-    if (chunkAmt <= 0) continue;
-
-    entries.push({
-      date: settleDate,
-      amount: Math.round(chunkAmt * 100) / 100,
-      paymentMode: sp.paymentMode || 'Bank Transfer',
-      referenceNo: referenceNo || sp.referenceNo || 'ADV-ADJ',
-      notes: notes ? `[Advance Adjusted] ${notes}` : defaultLabel,
-      supplierPaymentId: sp._id,
-      recordedBy
-    });
-    toApply = Math.round((toApply - chunkAmt) * 100) / 100;
-  }
-
-  return { entries, remainingAdvance: Math.max(0, Math.round((pool.availableAdvance - amount) * 100) / 100) };
 };
 
 export const deleteSupplierCredit = async (req, res) => {

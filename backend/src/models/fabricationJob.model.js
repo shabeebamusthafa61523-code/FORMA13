@@ -45,9 +45,27 @@ const dailyWageSchema = new mongoose.Schema({
   netPayable: { type: Number, default: 0, min: 0 },
   paymentMode: {
     type: String,
-    enum: ['Cash', 'UPI', 'Bank Transfer', 'Cheque'],
+    enum: ['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit/Pay Later'],
     default: 'Cash'
   },
+  isCreditWage: { type: Boolean, default: false },
+  creditSettlement: {
+    isSettled: { type: Boolean, default: false },
+    settledDate: { type: Date, default: null },
+    settledPaymentMode: { type: String, default: '' },
+    settledAmount: { type: Number, default: 0 },
+    referenceNo: { type: String, default: '', trim: true },
+    notes: { type: String, default: '', trim: true }
+  },
+  payments: [{
+    date: { type: Date, default: Date.now },
+    amount: { type: Number, required: true },
+    paymentMode: { type: String, default: 'Cash' },
+    referenceNo: { type: String, default: '', trim: true },
+    notes: { type: String, default: '', trim: true },
+    recordedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    createdAt: { type: Date, default: Date.now }
+  }],
   notes: { type: String, default: '', trim: true }
 }, { _id: true, timestamps: true });
 
@@ -178,6 +196,7 @@ const fabricationJobSchema = new mongoose.Schema({
     totalPurchases: { type: Number, default: 0 },
     grossWages: { type: Number, default: 0 },
     totalWageCredit: { type: Number, default: 0 },
+    totalWagePendingCredit: { type: Number, default: 0 },
     totalWages: { type: Number, default: 0 },
     totalExpenses: { type: Number, default: 0 },
     totalDirectCost: { type: Number, default: 0 },
@@ -261,9 +280,26 @@ fabricationJobSchema.methods.recalculateFinancials = function () {
 
   const totalQuotation = Math.max(0, grossQuotation - overallDiscountAmount);
 
-  const grossWages = (this.dailyWages || []).reduce((sum, item) => sum + (Number(item.totalWage) || 0), 0);
+  let grossWages = 0;
+  let totalWagePendingCredit = 0;
+  (this.dailyWages || []).forEach(item => {
+    const wGross = Number(item.totalWage) || 0;
+    const wAdv = Math.min(wGross, Math.max(0, Number(item.advanceDeducted) || 0));
+    const wNet = Math.max(0, Math.round((wGross - wAdv) * 100) / 100);
+    grossWages += wGross;
+
+    const isWageCredit = /credit/i.test(item.paymentMode || '') || Boolean(item.isCreditWage);
+    if (isWageCredit) {
+      const wPaid = (item.payments && item.payments.length > 0)
+        ? item.payments.reduce((s, p) => s + (Number(p.amount) || 0), 0)
+        : Number(item.creditSettlement?.settledAmount || 0);
+      const isSettled = Boolean(item.creditSettlement && item.creditSettlement.isSettled);
+      const remDue = isSettled ? 0 : Math.max(0, Math.round((wNet - wPaid) * 100) / 100);
+      totalWagePendingCredit += remDue;
+    }
+  });
   const totalWageCredit = (this.wageCredits || []).reduce((sum, item) => sum + (Number(item.amount) || 0), 0);
-  const totalWages = Math.max(0, grossWages - totalWageCredit);
+  const totalWages = Math.max(0, grossWages - totalWageCredit - totalWagePendingCredit);
 
     let grossPurchases = 0;
   let totalPurchaseCredit = 0;
@@ -308,6 +344,7 @@ fabricationJobSchema.methods.recalculateFinancials = function () {
     totalPurchases: Math.round(totalPurchases * 100) / 100,
     grossWages: Math.round(grossWages * 100) / 100,
     totalWageCredit: Math.round(totalWageCredit * 100) / 100,
+    totalWagePendingCredit: Math.round(totalWagePendingCredit * 100) / 100,
     totalWages: Math.round(totalWages * 100) / 100,
     totalExpenses: Math.round(totalExpenses * 100) / 100,
     totalDirectCost: Math.round(totalDirectCost * 100) / 100,

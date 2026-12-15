@@ -20,6 +20,8 @@ import {
   addDailyWage,
   updateDailyWage,
   deleteDailyWage,
+  settleJobWageCredit,
+  deleteWagePaymentLog,
   getPendingEmployeeAdvance,
   addWageCredit,
   deleteWageCredit,
@@ -48,6 +50,7 @@ import QuotationMaterialModal, { DEFAULT_FABRICATION_MATERIALS } from '../compon
 import WorkScopeModal, { DEFAULT_WORK_SCOPE_DESCRIPTIONS } from '../components/fabrication/WorkScopeModal';
 import PaymentReceiptModal from '../components/fabrication/PaymentReceiptModal';
 import QuotationUnitModal, { DEFAULT_FABRICATION_UNITS } from '../components/fabrication/QuotationUnitModal';
+import { getVendors } from '../services/accountsService';
 
 const UNIT_OPTIONS = [
   'Sq.Ft',
@@ -185,6 +188,18 @@ const FabricationJobDetailsPage = () => {
 
   const [isWageModalOpen, setIsWageModalOpen] = useState(false);
   const [editingWage, setEditingWage] = useState(null);
+
+  // Daily Wage Credit Settlement & Payment Logs Modal
+  const [wageToSettle, setWageToSettle] = useState(null);
+  const [isSettleWageModalOpen, setIsSettleWageModalOpen] = useState(false);
+  const [wageSettleSubmitting, setWageSettleSubmitting] = useState(false);
+  const [wageSettleForm, setWageSettleForm] = useState({
+    amount: '',
+    paymentMode: 'Cash',
+    date: new Date().toISOString().split('T')[0],
+    referenceNo: '',
+    notes: ''
+  });
 
   const [isExpenseModalOpen, setIsExpenseModalOpen] = useState(false);
   const [editingExpense, setEditingExpense] = useState(null);
@@ -570,11 +585,14 @@ const FabricationJobDetailsPage = () => {
     totalWage: 800,
     advanceDeducted: 0,
     paymentMode: 'Cash',
+    paidNowAmount: '',
+    paidNowMode: 'Cash',
     notes: ''
   });
   const [pendingAdvanceBalance, setPendingAdvanceBalance] = useState(0);
 
   // 3. Purchases & Expenses Form
+  const [vendorsWithBalances, setVendorsWithBalances] = useState([]);
   const [expenseForm, setExpenseForm] = useState({
     date: new Date().toISOString().split('T')[0],
     type: 'Purchase',
@@ -588,8 +606,30 @@ const FabricationJobDetailsPage = () => {
     rate: '',
     amount: '',
     paymentMode: 'Cash',
+    useAdvance: true,
+    advanceAmount: '',
     notes: ''
   });
+
+  const selectedVendorAdvance = useMemo(() => {
+    const target = String(expenseForm.vendorName || '').trim().toLowerCase();
+    if (!target) return 0;
+    const match = vendorsWithBalances.find(
+      v => String(v.name || '').trim().toLowerCase() === target
+    );
+    return Number(match?.availableAdvance || 0);
+  }, [expenseForm.vendorName, vendorsWithBalances]);
+
+  const effectiveWorkspaceAdvance = useMemo(() => {
+    if (editingExpense || expenseForm.type !== 'Purchase' || !expenseForm.useAdvance || selectedVendorAdvance <= 0) return 0;
+    const bill = Math.max(0, parseFloat(expenseForm.amount) || 0);
+    if (bill <= 0) return 0;
+    const maxCap = Math.min(bill, selectedVendorAdvance);
+    if (expenseForm.advanceAmount !== '' && expenseForm.advanceAmount !== null && expenseForm.advanceAmount !== undefined) {
+      return Math.min(maxCap, Math.max(0, parseFloat(expenseForm.advanceAmount) || 0));
+    }
+    return Math.round(maxCap * 100) / 100;
+  }, [editingExpense, expenseForm.type, expenseForm.useAdvance, expenseForm.amount, expenseForm.advanceAmount, selectedVendorAdvance]);
 
   // 4. Client Payment Form ("Amount Given")
   const [paymentForm, setPaymentForm] = useState({
@@ -644,10 +684,22 @@ const FabricationJobDetailsPage = () => {
     }
   }, []);
 
+  const fetchVendorsWithBalances = useCallback(async () => {
+    try {
+      const res = await getVendors();
+      if (res && res.success && Array.isArray(res.data)) {
+        setVendorsWithBalances(res.data);
+      }
+    } catch (err) {
+      console.warn('Failed to load vendor advance balances:', err);
+    }
+  }, []);
+
   useEffect(() => {
     fetchJob();
     fetchEmployees();
-  }, [fetchJob, fetchEmployees]);
+    fetchVendorsWithBalances();
+  }, [fetchJob, fetchEmployees, fetchVendorsWithBalances]);
 
   useEffect(() => {
     if (job?.quotationDiscount) {
@@ -1031,11 +1083,99 @@ const FabricationJobDetailsPage = () => {
           totalWage: 800,
           advanceDeducted: 0,
           paymentMode: 'Cash',
+          paidNowAmount: '',
+          paidNowMode: 'Cash',
           notes: ''
         });
       }
     } catch (err) {
       showToast(err.response?.data?.message || 'Failed to save daily wage', 'error');
+    }
+  };
+
+  const getWagePaidAndDue = (wage) => {
+    const gross = Number(wage?.totalWage || 0);
+    const adv = Math.min(gross, Math.max(0, Number(wage?.advanceDeducted || 0)));
+    const netPayable = Math.max(0, Math.round((gross - adv) * 100) / 100);
+    const isCredit = /credit/i.test(wage?.paymentMode || '') || Boolean(wage?.isCreditWage);
+    const logs = Array.isArray(wage?.payments) ? wage.payments : [];
+    const paid = isCredit
+      ? (logs.length > 0
+          ? Math.round(logs.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100) / 100
+          : (wage?.creditSettlement?.isSettled ? Number(wage.creditSettlement.settledAmount || netPayable) : Number(wage?.creditSettlement?.settledAmount || 0)))
+      : netPayable;
+    const due = isCredit
+      ? (wage?.creditSettlement?.isSettled && logs.length === 0 ? 0 : Math.max(0, Math.round((netPayable - paid) * 100) / 100))
+      : 0;
+    return { gross, adv, netPayable, isCredit, logs, paid, due };
+  };
+
+  const handleOpenSettleWage = (wage) => {
+    const { due } = getWagePaidAndDue(wage);
+    setWageToSettle(wage);
+    setWageSettleForm({
+      amount: String(due > 0 ? due : ''),
+      paymentMode: 'Cash',
+      date: new Date().toISOString().split('T')[0],
+      referenceNo: '',
+      notes: ''
+    });
+    setIsSettleWageModalOpen(true);
+  };
+
+  const handleConfirmSettleWage = async (e) => {
+    e.preventDefault();
+    if (!job?._id || !wageToSettle || wageSettleSubmitting) return;
+    setWageSettleSubmitting(true);
+    try {
+      const res = await settleJobWageCredit(job._id, wageToSettle._id, {
+        amount: Number(wageSettleForm.amount),
+        paymentMode: wageSettleForm.paymentMode,
+        date: wageSettleForm.date,
+        referenceNo: wageSettleForm.referenceNo,
+        notes: wageSettleForm.notes
+      });
+      if (res && res.success) {
+        showToast(res.message || 'Wage payment recorded', 'success');
+        setJob(res.data);
+        const updatedWage = res.data?.dailyWages?.find(w => String(w._id) === String(wageToSettle._id));
+        if (updatedWage) {
+          const { due } = getWagePaidAndDue(updatedWage);
+          if (due > 0) {
+            setWageToSettle(updatedWage);
+            setWageSettleForm(prev => ({ ...prev, amount: String(due), referenceNo: '', notes: '' }));
+          } else {
+            setIsSettleWageModalOpen(false);
+            setWageToSettle(null);
+          }
+        } else {
+          setIsSettleWageModalOpen(false);
+          setWageToSettle(null);
+        }
+      }
+    } catch (err) {
+      showToast(err.response?.data?.message || 'Failed to settle wage payment', 'error');
+    } finally {
+      setWageSettleSubmitting(false);
+    }
+  };
+
+  const handleDeleteWagePaymentLog = async (wageId, paymentId) => {
+    if (!job?._id) return;
+    try {
+      const res = await deleteWagePaymentLog(job._id, wageId, paymentId);
+      if (res && res.success) {
+        showToast('Wage payment log removed', 'success');
+        setJob(res.data);
+        const updatedWage = res.data?.dailyWages?.find(w => String(w._id) === String(wageId));
+        if (updatedWage) {
+          setWageToSettle(updatedWage);
+          const { due } = getWagePaidAndDue(updatedWage);
+          setWageSettleForm(prev => ({ ...prev, amount: String(due > 0 ? due : '') }));
+        }
+      }
+    } catch (err) {
+      showToast(err.response?.data?.message || 'Failed to remove payment log', 'error');
     }
   };
 
@@ -1056,6 +1196,8 @@ const FabricationJobDetailsPage = () => {
       totalWage: wage.totalWage ?? 0,
       advanceDeducted: existingDed,
       paymentMode: wage.paymentMode || 'Cash',
+      paidNowAmount: '',
+      paidNowMode: 'Cash',
       notes: wage.notes || ''
     });
     setIsWageModalOpen(true);
@@ -1158,13 +1300,16 @@ const FabricationJobDetailsPage = () => {
     }
 
     const isLumpSum = expenseForm.type === 'Purchase' && expenseForm.pricingType === 'lump_sum';
+    const shouldUseAdvance = !editingExpense && expenseForm.type === 'Purchase' && selectedVendorAdvance > 0 && Boolean(expenseForm.useAdvance);
     const payload = {
       ...expenseForm,
       itemDescription: (expenseForm.itemDescription || '').trim(),
       unit: isLumpSum ? '—' : (expenseForm.unit || 'Nos'),
       quantity: isLumpSum ? 0 : (expenseForm.type === 'Expense' ? 1 : (parseFloat(expenseForm.quantity) || 1)),
       rate: isLumpSum ? 0 : (expenseForm.type === 'Expense' ? (parseFloat(expenseForm.amount) || 0) : (parseFloat(expenseForm.rate) || 0)),
-      amount: parseFloat(expenseForm.amount) || 0
+      amount: parseFloat(expenseForm.amount) || 0,
+      useAdvance: shouldUseAdvance,
+      advanceAmount: shouldUseAdvance && expenseForm.advanceAmount !== '' ? Number(expenseForm.advanceAmount) : null
     };
 
     try {
@@ -1176,8 +1321,14 @@ const FabricationJobDetailsPage = () => {
       }
 
       if (res && res.success) {
-        showToast(editingExpense ? 'Entry updated successfully' : `${expenseForm.type} recorded successfully`, 'success');
+        showToast(
+          editingExpense
+            ? 'Entry updated successfully'
+            : (res.message || `${expenseForm.type} recorded successfully`),
+          'success'
+        );
         setJob(res.data);
+        fetchVendorsWithBalances();
         setIsExpenseModalOpen(false);
         setEditingExpense(null);
         setExpenseForm({
@@ -1193,6 +1344,8 @@ const FabricationJobDetailsPage = () => {
           rate: '',
           amount: '',
           paymentMode: 'Cash',
+          useAdvance: true,
+          advanceAmount: '',
           notes: ''
         });
       }
@@ -1235,6 +1388,7 @@ const FabricationJobDetailsPage = () => {
           if (res && res.success) {
             showToast(`${entry.type} record deleted`, 'success');
             setJob(res.data);
+            fetchVendorsWithBalances();
           }
         } catch (err) {
           showToast('Failed to delete expense entry', 'error');
@@ -2661,6 +2815,45 @@ const FabricationJobDetailsPage = () => {
                   </button>
                 </div>
               </div>
+
+              {expenseForm.type === 'Purchase' && selectedVendorAdvance > 0 && (
+                <div className="p-2.5 rounded-xl border border-sky-200 dark:border-sky-800 bg-sky-50/80 dark:bg-sky-950/40 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+                  <label className="flex items-center gap-2 cursor-pointer font-semibold text-sky-900 dark:text-sky-200">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(expenseForm.useAdvance)}
+                      onChange={(e) => setExpenseForm(prev => ({ ...prev, useAdvance: e.target.checked, advanceAmount: '' }))}
+                      className="rounded border-sky-400 text-sky-600 focus:ring-sky-500 cursor-pointer"
+                    />
+                    <span>
+                      Deduct from <strong>{expenseForm.vendorName}</strong> Available Advance (<strong>{formatCurrency(selectedVendorAdvance)}</strong>)
+                    </span>
+                  </label>
+                  {expenseForm.useAdvance && (
+                    <div className="flex items-center flex-wrap gap-3">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[11px] font-semibold text-sky-800 dark:text-sky-300">Use Advance:</span>
+                        <input
+                          type="number"
+                          min="0"
+                          max={Math.min(parseFloat(expenseForm.amount) || 0, selectedVendorAdvance)}
+                          step="0.01"
+                          placeholder={String(Math.min(parseFloat(expenseForm.amount) || 0, selectedVendorAdvance))}
+                          value={expenseForm.advanceAmount}
+                          onChange={(e) => setExpenseForm(prev => ({ ...prev, advanceAmount: e.target.value }))}
+                          className="w-24 px-2 py-1 rounded-lg border border-sky-300 dark:border-sky-700 bg-white dark:bg-slate-900 text-xs font-bold text-right font-mono"
+                        />
+                      </div>
+                      <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400">
+                        {expenseForm.paymentMode === 'Credit/Pay Later'
+                          ? `Remaining Credit Due: ${formatCurrency(Math.max(0, (parseFloat(expenseForm.amount) || 0) - effectiveWorkspaceAdvance))}`
+                          : `Balance (${expenseForm.paymentMode}): ${formatCurrency(Math.max(0, (parseFloat(expenseForm.amount) || 0) - effectiveWorkspaceAdvance))}`
+                        }
+                      </span>
+                    </div>
+                  )}
+                </div>
+              )}
             </>
           )}
         </form>
@@ -3407,15 +3600,20 @@ const FabricationJobDetailsPage = () => {
             </div>
           </div>
 
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 flex-wrap">
+            {Number(fin.totalWagePendingCredit || 0) > 0 && (
+              <span className="px-2.5 py-1 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] font-bold text-amber-700 dark:text-amber-300 font-mono">
+                Unpaid Wage Credit: {formatCurrency(fin.totalWagePendingCredit)}
+              </span>
+            )}
             <button
               type="button"
               onClick={() => setIsWageCreditModalOpen(true)}
               className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 active:scale-95 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-              title="Add Credit to deduct from Total Wage"
+              title="Non-cash wage cut/adjustment (for unpaid shifts, choose Credit/Pay Later in Payment Mode)"
             >
               <CreditCard size={14} />
-              <span>+ Add Credit</span>
+              <span>+ Wage Deduction</span>
             </button>
 
             <div className="text-right">
@@ -3556,13 +3754,58 @@ const FabricationJobDetailsPage = () => {
             </label>
             <select
               value={wageForm.paymentMode || 'Cash'}
-              onChange={(e) => setWageForm({ ...wageForm, paymentMode: e.target.value })}
+              onChange={(e) => setWageForm({ ...wageForm, paymentMode: e.target.value, paidNowAmount: '' })}
               className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
             >
-              {['Cash', 'UPI', 'Bank Transfer', 'Cheque'].map(pm => (
+              {['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit/Pay Later'].map(pm => (
                 <option key={pm} value={pm}>{pm}</option>
               ))}
             </select>
+
+            {wageForm.paymentMode === 'Credit/Pay Later' && (() => {
+              const netWage = Math.max(0, Number(wageForm.totalWage || 0) - Number(wageForm.advanceDeducted || 0));
+              const paidNow = Math.min(netWage, Math.max(0, Number(wageForm.paidNowAmount || 0)));
+              const remDue = Math.max(0, Math.round((netWage - paidNow) * 100) / 100);
+              return (
+                <div className="flex flex-wrap items-center gap-2.5 px-3 py-1.5 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800">
+                  <label className="flex items-center gap-1.5 font-semibold text-amber-900 dark:text-amber-200">
+                    <span>Paid Now (₹):</span>
+                    <input
+                      type="number"
+                      min="0"
+                      max={netWage}
+                      step="0.01"
+                      placeholder="0"
+                      value={wageForm.paidNowAmount}
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        if (raw === '') {
+                          setWageForm(prev => ({ ...prev, paidNowAmount: '' }));
+                          return;
+                        }
+                        const num = Math.max(0, Number(raw) || 0);
+                        setWageForm(prev => ({ ...prev, paidNowAmount: num > netWage ? String(netWage) : raw }));
+                      }}
+                      className="w-24 px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-bold font-mono text-right"
+                    />
+                  </label>
+                  {paidNow > 0 && (
+                    <select
+                      value={wageForm.paidNowMode || 'Cash'}
+                      onChange={(e) => setWageForm(prev => ({ ...prev, paidNowMode: e.target.value }))}
+                      className="px-2 py-1 rounded-lg border border-amber-300 dark:border-amber-700 bg-white dark:bg-slate-900 text-xs font-semibold cursor-pointer"
+                    >
+                      {['Cash', 'UPI', 'Bank Transfer', 'Cheque'].map(pm => (
+                        <option key={pm} value={pm}>{pm}</option>
+                      ))}
+                    </select>
+                  )}
+                  <span className="font-bold text-rose-600 dark:text-rose-400 font-mono">
+                    Credit Due Later: {formatCurrency(remDue)}
+                  </span>
+                </div>
+              );
+            })()}
           </div>
 
           {(pendingAdvanceBalance > 0 || Number(wageForm.advanceDeducted || 0) > 0) && (
@@ -3611,11 +3854,12 @@ const FabricationJobDetailsPage = () => {
                 <thead>
                   <tr className="border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                     <th className="py-3 px-4">Employee / Fabricator</th>
-                    <th className="py-3 px-4">Shift & Work Notes</th>
+                    <th className="py-3 px-4">Shift &amp; Work Notes</th>
                     <th className="py-3 px-4 text-right">Daily Rate</th>
                     <th className="py-3 px-4 text-right">Overtime</th>
                     <th className="py-3 px-4 text-right">Total Wage</th>
-                    <th className="py-3 px-4 text-center w-24">Actions</th>
+                    <th className="py-3 px-4 text-center">Mode / Status</th>
+                    <th className="py-3 px-4 text-center w-28">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -3623,7 +3867,7 @@ const FabricationJobDetailsPage = () => {
                     <React.Fragment key={group.key}>
                       {/* Minimal Date Head Row */}
                       <tr className="bg-slate-100/80 dark:bg-slate-800/70 border-t border-b border-slate-200 dark:border-slate-700">
-                        <td colSpan={6} className="py-2 px-4">
+                        <td colSpan={7} className="py-2 px-4">
                           <div className="flex items-center justify-between text-xs">
                             <div className="flex items-center gap-2">
                               <Calendar size={13} className="text-indigo-600 dark:text-indigo-400 shrink-0" />
@@ -3645,7 +3889,9 @@ const FabricationJobDetailsPage = () => {
                       </tr>
 
                       {/* Shift / Employee Rows under this Date */}
-                      {group.entries.map((wage) => (
+                      {group.entries.map((wage) => {
+                        const { netPayable, isCredit, paid, due, logs } = getWagePaidAndDue(wage);
+                        return (
                         <tr key={wage._id} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/40">
                           <td className="py-3 px-4 font-bold text-slate-900 dark:text-white whitespace-nowrap">
                             👷 {wage.employeeName}
@@ -3672,12 +3918,77 @@ const FabricationJobDetailsPage = () => {
                             <div>{formatCurrency(wage.totalWage)}</div>
                             {Number(wage.advanceDeducted || 0) > 0 && (
                               <div className="text-[10.5px] font-semibold text-amber-600 dark:text-amber-400 mt-0.5">
-                                Adv Ded: −{formatCurrency(wage.advanceDeducted)} • Net: {formatCurrency(wage.netPayable ?? Math.max(0, Number(wage.totalWage || 0) - Number(wage.advanceDeducted || 0)))}
+                                Adv Ded: −{formatCurrency(wage.advanceDeducted)} • Net: {formatCurrency(netPayable)}
+                              </div>
+                            )}
+                            {isCredit && paid > 0 && due > 0 && (
+                              <div className="text-[10px] font-semibold text-emerald-600 dark:text-emerald-400">
+                                Paid: {formatCurrency(paid)} • <span className="text-rose-600 dark:text-rose-400">Due: {formatCurrency(due)}</span>
                               </div>
                             )}
                           </td>
-                          <td className="py-3 px-4 text-center">
+                          <td className="py-3 px-4 text-center whitespace-nowrap">
+                            {isCredit ? (
+                              due <= 0 ? (
+                                <div className="flex flex-col items-center">
+                                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-300">
+                                    <CheckCircle2 size={11} />
+                                    <span>Settled ({wage.creditSettlement?.settledPaymentMode || 'Paid'})</span>
+                                  </span>
+                                  {logs.length > 0 && (
+                                    <span className="text-[9.5px] text-slate-400 mt-0.5">
+                                      Paid: {formatCurrency(paid)}
+                                    </span>
+                                  )}
+                                </div>
+                              ) : paid > 0 ? (
+                                <div className="flex flex-col items-center">
+                                  <span className="inline-block px-2 py-0.5 rounded text-[10.5px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-300">
+                                    Credit (Partial)
+                                  </span>
+                                  <span className="text-[10px] font-black font-mono text-rose-600 dark:text-rose-400 mt-0.5">
+                                    {formatCurrency(due)} Due
+                                  </span>
+                                </div>
+                              ) : (
+                                <div className="flex flex-col items-center">
+                                  <span className="inline-block px-2 py-0.5 rounded text-[10.5px] font-bold bg-amber-100 text-amber-800 dark:bg-amber-950/60 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                                    Credit/Pay Later
+                                  </span>
+                                  <span className="text-[10px] font-black font-mono text-rose-600 dark:text-rose-400 mt-0.5">
+                                    {formatCurrency(due)} Due
+                                  </span>
+                                </div>
+                              )
+                            ) : (
+                              <span className="inline-block px-2 py-0.5 rounded text-[11px] font-bold bg-emerald-100 text-emerald-800 dark:bg-emerald-950/60 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                                {wage.paymentMode || 'Cash'}
+                              </span>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-center whitespace-nowrap">
                             <div className="flex items-center justify-center gap-1.5">
+                              {isCredit && due > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenSettleWage(wage)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[11px] font-bold bg-amber-500 hover:bg-amber-600 text-white shadow-2xs cursor-pointer"
+                                  title="Pay / Settle remaining credit wage"
+                                >
+                                  <CreditCard size={11} />
+                                  <span>Settle</span>
+                                </button>
+                              )}
+                              {isCredit && (paid > 0 || logs.length > 0) && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleOpenSettleWage(wage)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md text-[10.5px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 cursor-pointer"
+                                  title="View Wage Settlement History"
+                                >
+                                  Logs
+                                </button>
+                              )}
                               <button
                                 onClick={() => openEditWageModal(wage)}
                                 className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
@@ -3695,7 +4006,8 @@ const FabricationJobDetailsPage = () => {
                             </div>
                           </td>
                         </tr>
-                      ))}
+                        );
+                      })}
                     </React.Fragment>
                   ))}
                   {/* Gross Total row */}
@@ -3706,31 +4018,44 @@ const FabricationJobDetailsPage = () => {
                     <td className="py-2.5 px-4 text-right text-sm text-slate-800 dark:text-slate-200 font-mono">
                       {formatCurrency(fin.grossWages || fin.totalWages)}
                     </td>
-                    <td></td>
+                    <td colSpan={2}></td>
                   </tr>
+
+                  {/* Pending Unpaid Wage Credit row */}
+                  {Number(fin.totalWagePendingCredit || 0) > 0 && (
+                    <tr className="bg-amber-50/40 dark:bg-amber-950/20 text-xs border-t border-amber-200/50 dark:border-amber-900/30">
+                      <td colSpan={4} className="py-2 px-4 text-right text-[11px] uppercase text-amber-700 dark:text-amber-400 font-bold tracking-wider">
+                        Less: Unpaid Wage Credit Due Later:
+                      </td>
+                      <td className="py-2 px-4 text-right font-black font-mono text-amber-600 dark:text-amber-400">
+                        - {formatCurrency(fin.totalWagePendingCredit)}
+                      </td>
+                      <td colSpan={2}></td>
+                    </tr>
+                  )}
 
                   {/* Wage Credit rows (deductions from wage) */}
                   {(job?.wageCredits || []).map((credit) => (
                     <tr key={credit._id} className="bg-amber-50/50 dark:bg-amber-950/20 text-xs border-t border-amber-200/50 dark:border-amber-900/30">
                       <td colSpan={2} className="py-2 px-4 text-amber-800 dark:text-amber-300 font-semibold">
                         <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-900/50 text-[10px] font-bold uppercase tracking-wider text-amber-800 dark:text-amber-200 mr-2">
-                          Credit / Advance
+                          Wage Deduction
                         </span>
-                        <span>{credit.employeeName || 'General / Worker Advance'}</span>
+                        <span>{credit.employeeName || 'General / Deduction'}</span>
                         {credit.notes && <span className="text-slate-400 font-normal ml-2">({credit.notes})</span>}
                       </td>
                       <td colSpan={2} className="py-2 px-4 text-right text-[11px] text-amber-700 dark:text-amber-400 font-medium">
-                        Credited Amount:
+                        Deducted Amount:
                       </td>
                       <td className="py-2 px-4 text-right font-black font-mono text-amber-600 dark:text-amber-400">
                         - {formatCurrency(credit.amount)}
                       </td>
-                      <td className="py-2 px-4 text-center">
+                      <td colSpan={2} className="py-2 px-4 text-center">
                         <button
                           type="button"
                           onClick={() => promptDeleteWageCredit(credit)}
                           className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded transition cursor-pointer"
-                          title="Remove this Credit"
+                          title="Remove this Wage Deduction"
                         >
                           <Trash2 size={13} />
                         </button>
@@ -3738,16 +4063,16 @@ const FabricationJobDetailsPage = () => {
                     </tr>
                   ))}
 
-                  {/* Net Total row (when credits exist) */}
-                  {(job?.wageCredits || []).length > 0 && (
+                  {/* Net Total row (when deductions or pending wage credit exist) */}
+                  {((job?.wageCredits || []).length > 0 || Number(fin.totalWagePendingCredit || 0) > 0) && (
                     <tr className="bg-rose-50/40 dark:bg-rose-950/20 font-black border-t border-rose-200 dark:border-rose-900/50">
                       <td colSpan={4} className="py-2.5 px-4 text-right text-[11px] uppercase text-rose-700 dark:text-rose-300 tracking-wider">
-                        Net Total Wages Incurred (After Credit):
+                        Net Paid Wages Incurred:
                       </td>
                       <td className="py-2.5 px-4 text-right text-base text-rose-600 dark:text-rose-400 font-mono">
                         {formatCurrency(fin.totalWages)}
                       </td>
-                      <td></td>
+                      <td colSpan={2}></td>
                     </tr>
                   )}
                 </tbody>
@@ -4513,10 +4838,10 @@ const FabricationJobDetailsPage = () => {
                 </span>
                 <div>
                   <h3 className="text-base font-bold text-slate-900 dark:text-white">
-                    Add Wage Credit / Advance
+                    Add Wage Deduction (Non-Cash Cut)
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    This credited amount will deduct directly from Total Wages.
+                    Deducts directly from Total Wages. For unpaid wages, select Credit/Pay Later in Payment Mode. For advance cash paid, use Employee Advances.
                   </p>
                 </div>
               </div>
@@ -4753,10 +5078,15 @@ const FabricationJobDetailsPage = () => {
                   onChange={(e) => setWageForm({ ...wageForm, paymentMode: e.target.value })}
                   className="w-full px-3 py-2 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 cursor-pointer"
                 >
-                  {['Cash', 'UPI', 'Bank Transfer', 'Cheque'].map(pm => (
+                  {['Cash', 'UPI', 'Bank Transfer', 'Cheque', 'Credit/Pay Later'].map(pm => (
                     <option key={pm} value={pm}>{pm}</option>
                   ))}
                 </select>
+                {editingWage && (/credit/i.test(editingWage.paymentMode || '') || editingWage.isCreditWage) && wageForm.paymentMode !== 'Credit/Pay Later' && getWagePaidAndDue(editingWage).paid > 0 && (
+                  <p className="mt-1.5 text-[11px] font-semibold text-amber-700 dark:text-amber-400">
+                    Switching to {wageForm.paymentMode} will clear existing {formatCurrency(getWagePaidAndDue(editingWage).paid)} settlement log(s) and mark this wage as directly paid.
+                  </p>
+                )}
               </div>
 
               <div className="p-3 bg-indigo-50 dark:bg-indigo-950/40 rounded-xl space-y-2">
@@ -4814,6 +5144,192 @@ const FabricationJobDetailsPage = () => {
                 </button>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* 2C. Settle Daily Wage Credit & Payment History Modal */}
+      {isSettleWageModalOpen && wageToSettle && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/60 backdrop-blur-xs p-4 overflow-y-auto">
+          <div className="bg-white dark:bg-slate-900 rounded-2xl max-w-lg w-full p-5 shadow-xl border border-slate-200 dark:border-slate-800 space-y-4">
+            {(() => {
+              const { gross, adv, netPayable, logs, paid, due } = getWagePaidAndDue(wageToSettle);
+              const enterAmt = Number(wageSettleForm.amount || 0);
+              const remAfter = Math.max(0, Math.round((due - enterAmt) * 100) / 100);
+              return (
+                <>
+                  <div className="flex items-center justify-between pb-3 border-b border-slate-200 dark:border-slate-800">
+                    <div className="flex items-center gap-2">
+                      <span className="p-2 bg-amber-100 dark:bg-amber-950/50 text-amber-600 rounded-xl">
+                        <CreditCard size={18} />
+                      </span>
+                      <div>
+                        <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                          Wage Credit Settlement — {wageToSettle.employeeName}
+                        </h3>
+                        <p className="text-[11px] text-slate-500">
+                          Work Date: {formatDate(wageToSettle.date)} • {wageToSettle.shiftType}
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => { setIsSettleWageModalOpen(false); setWageToSettle(null); }}
+                      className="text-slate-400 hover:text-slate-600 cursor-pointer"
+                    >
+                      <X size={18} />
+                    </button>
+                  </div>
+
+                  {/* Summary Card */}
+                  <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200 dark:border-slate-700 space-y-1 text-xs">
+                    <div className="flex justify-between">
+                      <span className="text-slate-500">Gross Wage{adv > 0 ? ` (after ₹${adv} adv)` : ''}:</span>
+                      <span className="font-bold font-mono">{formatCurrency(adv > 0 ? netPayable : gross)}</span>
+                    </div>
+                    <div className="flex justify-between text-emerald-600 dark:text-emerald-400">
+                      <span>Already Paid:</span>
+                      <span className="font-bold font-mono">{formatCurrency(paid)}</span>
+                    </div>
+                    <div className="flex justify-between pt-1 border-t border-slate-200 dark:border-slate-700 font-black">
+                      <span>Remaining Due Balance:</span>
+                      <span className="font-mono text-rose-600 dark:text-rose-400">{formatCurrency(due)}</span>
+                    </div>
+                  </div>
+
+                  {/* Existing Payment Logs */}
+                  {logs.length > 0 && (
+                    <div className="space-y-1.5">
+                      <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                        Payment Logs ({logs.length})
+                      </div>
+                      <div className="max-h-40 overflow-y-auto space-y-1.5">
+                        {logs.map(p => (
+                          <div key={p._id} className="p-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 flex items-center justify-between text-xs">
+                            <div>
+                              <div className="font-bold text-emerald-800 dark:text-emerald-300">
+                                {formatCurrency(p.amount)} via {p.paymentMode}
+                              </div>
+                              <div className="text-[10px] text-emerald-700/80 dark:text-emerald-400">
+                                {formatDate(p.date)}{p.referenceNo ? ` • Ref: ${p.referenceNo}` : ''}{p.notes ? ` • ${p.notes}` : ''}
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteWagePaymentLog(wageToSettle._id, p._id)}
+                              className="p-1 text-slate-400 hover:text-rose-600 cursor-pointer"
+                              title="Delete payment log"
+                            >
+                              <Trash2 size={13} />
+                            </button>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Add Settlement Payment Form */}
+                  {due > 0 && (
+                    <form onSubmit={handleConfirmSettleWage} className="space-y-3 pt-2 border-t border-slate-200 dark:border-slate-800">
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                              Pay Amount (₹) *
+                            </label>
+                            {enterAmt !== due && (
+                              <button
+                                type="button"
+                                onClick={() => setWageSettleForm(prev => ({ ...prev, amount: String(due) }))}
+                                className="text-[10px] font-bold text-indigo-600 hover:underline cursor-pointer"
+                              >
+                                Full ({formatCurrency(due)})
+                              </button>
+                            )}
+                          </div>
+                          <input
+                            type="number"
+                            step="0.01"
+                            min="0.01"
+                            max={due}
+                            required
+                            value={wageSettleForm.amount}
+                            onChange={(e) => setWageSettleForm(prev => ({ ...prev, amount: e.target.value }))}
+                            className="w-full px-3 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg font-bold font-mono"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            Payment Mode *
+                          </label>
+                          <select
+                            value={wageSettleForm.paymentMode}
+                            onChange={(e) => setWageSettleForm(prev => ({ ...prev, paymentMode: e.target.value }))}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg font-semibold cursor-pointer"
+                          >
+                            <option value="Cash">Cash</option>
+                            <option value="UPI">UPI</option>
+                            <option value="Bank Transfer">Bank Transfer</option>
+                            <option value="Cheque">Cheque</option>
+                          </select>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-2 gap-2.5">
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            Payment Date *
+                          </label>
+                          <input
+                            type="date"
+                            required
+                            value={wageSettleForm.date}
+                            onChange={(e) => setWageSettleForm(prev => ({ ...prev, date: e.target.value }))}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                            Notes / Ref
+                          </label>
+                          <input
+                            type="text"
+                            placeholder="Optional remarks"
+                            value={wageSettleForm.notes}
+                            onChange={(e) => setWageSettleForm(prev => ({ ...prev, notes: e.target.value }))}
+                            className="w-full px-2.5 py-1.5 text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg"
+                          />
+                        </div>
+                      </div>
+
+                      {enterAmt > 0 && enterAmt < due && (
+                        <div className="p-2 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-[11px] text-amber-800 dark:text-amber-300 font-semibold">
+                          Partial payment: Remaining {formatCurrency(remAfter)} stays pending as Credit Due.
+                        </div>
+                      )}
+
+                      <div className="flex items-center justify-end gap-2 pt-2">
+                        <button
+                          type="button"
+                          onClick={() => { setIsSettleWageModalOpen(false); setWageToSettle(null); }}
+                          className="px-3 py-1.5 text-xs font-semibold rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 cursor-pointer"
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={wageSettleSubmitting || enterAmt <= 0 || enterAmt > due}
+                          className="px-4 py-1.5 text-xs font-bold rounded-lg bg-amber-500 hover:bg-amber-600 text-white shadow-xs flex items-center gap-1.5 disabled:opacity-50 cursor-pointer"
+                        >
+                          {wageSettleSubmitting && <Loader2 size={12} className="animate-spin" />}
+                          <span>Confirm Wage Payment</span>
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                </>
+              );
+            })()}
           </div>
         </div>
       )}
