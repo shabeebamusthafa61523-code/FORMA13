@@ -443,7 +443,7 @@ const PaymentReceiptModal = ({
                 {/* Company Address & Contacts */}
                 <div className="text-[10.5px] leading-tight space-y-0.5 pt-1 text-slate-600 font-medium">
                   <p>perinthalmanna,malappuram Dt.,pin:679322</p>
-                  <p>ph:8139-877848,7736-692975</p>
+                  <p>ph:+91 77366 02311,8139-877848,7736-692975</p>
                   <p>Email:forma13interiors@gmail.com</p>
                 </div>
               </div>
