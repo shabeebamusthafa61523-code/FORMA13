@@ -436,7 +436,7 @@ const PurchaseExpenseInvoiceModal = ({
                 <div className="text-[10px] leading-tight space-y-0.5 pt-0.5 font-medium" style={{ color: '#475569' }}>
                   <p className="font-bold text-slate-800">FABTEC FABRICATION & ENGINEERING WORKS</p>
                   <p>perinthalmanna,malappuram Dt.,pin:679322</p>
-                  <p>ph:8139-877848,7736-692975</p>
+                  <p>ph:+91 77366 02311,8139-877848,7736-692975</p>
                   <p>Email:forma13interiors@gmail.com</p>
                 </div>
               </div>

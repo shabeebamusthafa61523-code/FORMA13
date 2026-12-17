@@ -128,7 +128,7 @@ const PayslipModal = ({ isOpen, onClose, salaryRecord, onSaved }) => {
   const handleWhatsAppShare = () => {
     const rawPhone = String(workerPhone || '').replace(/\D/g, '');
     const cleanPhone = rawPhone.length === 10 ? `91${rawPhone}` : rawPhone;
-    const msg = `*WAGE SLIP - FABTEC WORKS*\n────────────────────\n🧾 *Slip No:* ${slipNo}\n📅 *Date:* ${paymentDateStr}\n👤 *Employee:* ${empName} (${empCode})\n💼 *Role:* ${designation}\n💰 *Daily Wage:* ₹${dailyRate.toLocaleString('en-IN')}\n💵 *Net Paid:* ₹${paidAmount.toLocaleString('en-IN')}\n💳 *Mode:* ${paymentMode}\n📌 *Status:* ${currentStatus}\n${remarks ? `📝 *Remarks:* ${remarks}\n` : ''}────────────────────\n*FABTEC WORKS & ENGINEERING*\nperinthalmanna,malappuram Dt.,pin:679322\nph:8139-877848,7736-692975\nEmail:forma13interiors@gmail.com`;
+    const msg = `*WAGE SLIP - FABTEC WORKS*\n────────────────────\n🧾 *Slip No:* ${slipNo}\n📅 *Date:* ${paymentDateStr}\n👤 *Employee:* ${empName} (${empCode})\n💼 *Role:* ${designation}\n💰 *Daily Wage:* ₹${dailyRate.toLocaleString('en-IN')}\n💵 *Net Paid:* ₹${paidAmount.toLocaleString('en-IN')}\n💳 *Mode:* ${paymentMode}\n📌 *Status:* ${currentStatus}\n${remarks ? `📝 *Remarks:* ${remarks}\n` : ''}────────────────────\n*FABTEC WORKS & ENGINEERING*\nperinthalmanna,malappuram Dt.,pin:679322\nph:+91 77366 02311,8139-877848,7736-692975\nEmail:forma13interiors@gmail.com`;
     const url = cleanPhone 
       ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(msg)}`
       : `https://wa.me/?text=${encodeURIComponent(msg)}`;
@@ -324,7 +324,7 @@ const PayslipModal = ({ isOpen, onClose, salaryRecord, onSaved }) => {
                     FABTEC WORKS & ENGINEERING
                   </h2>
                   <p className="text-[11px] text-slate-500 font-medium">
-                    perinthalmanna,malappuram Dt.,pin:679322 • ph:8139-877848,7736-692975 • Email:forma13interiors@gmail.com
+                    perinthalmanna,malappuram Dt.,pin:679322 • ph:+91 77366 02311,8139-877848,7736-692975 • Email:forma13interiors@gmail.com
                   </p>
                 </div>
 
