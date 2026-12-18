@@ -392,7 +392,7 @@ const OverallFabricationLedgerModal = ({
                   <p className="font-bold text-slate-800">FABTEC FABRICATION & ENGINEERING WORKS</p>
                   <p>perinthalmanna,malappuram Dt.,pin:679322</p>
                   <p>ph:+91 77366 02311,8139-877848,7736-692975</p>
-                  <p>Email:forma13interiors@gmail.com</p>
+                  <p>Email:forma13interior@gmail.com</p>
                 </div>
               </div>
 

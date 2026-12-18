@@ -1388,7 +1388,7 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
                     <div className="text-[10px] leading-tight text-slate-500 font-medium space-y-0.5">
                       <p>perinthalmanna,malappuram Dt.,pin:679322</p>
                       <p>ph:+91 77366 02311,8139-877848,7736-692975</p>
-                      <p>Email:forma13interiors@gmail.com</p>
+                      <p>Email:forma13interior@gmail.com</p>
                     </div>
                   </div>
 
