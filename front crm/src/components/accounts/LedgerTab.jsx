@@ -661,7 +661,7 @@ const LedgerTab = () => {
           <div className="bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800 rounded-2xl p-3.5 shadow-2xs flex items-center justify-between">
             <div>
               <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Closing Balance Due</p>
-              <p className={`text-base font-black font-mono mt-0.5 ${summaryMetrics.closingBalance > 0 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
+              <p className={`text-base font-black font-mono mt-0.5 ${summaryMetrics.closingBalance >= 0.5 ? 'text-amber-600 dark:text-amber-400' : 'text-emerald-600 dark:text-emerald-400'}`}>
                 ₹{Math.round(summaryMetrics.closingBalance).toLocaleString('en-IN')}
               </p>
             </div>
@@ -674,11 +674,11 @@ const LedgerTab = () => {
             <div>
               <p className="text-[10px] font-extrabold uppercase tracking-wider text-slate-400">Account Status</p>
               <span className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-extrabold mt-1 border ${
-                summaryMetrics.closingBalance <= 0.01 
+                summaryMetrics.closingBalance < 0.5 
                   ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
                   : 'bg-amber-50 dark:bg-amber-950/50 border-amber-200 dark:border-amber-800 text-amber-700 dark:text-amber-300'
               }`}>
-                {summaryMetrics.closingBalance <= 0.01 ? (
+                {summaryMetrics.closingBalance < 0.5 ? (
                   <>
                     <CheckCircle2 size={12} /> Account Settled
                   </>
