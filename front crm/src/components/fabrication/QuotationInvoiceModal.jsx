@@ -339,7 +339,7 @@ const QuotationInvoiceModal = ({
   const totalQuoted = financials.totalQuotation || Math.max(0, grossTotal - discountAmount);
   const amountReceived = financials.totalAmountReceived || 0;
   const balanceDue = financials.balanceDue ?? Math.max(0, totalQuoted - amountReceived);
-  const isFullyPaid = (balanceDue <= 0.01) && (amountReceived > 0 || (totalQuoted > 0 && amountReceived >= totalQuoted));
+  const isFullyPaid = (balanceDue < 0.5) && (amountReceived > 0 || (totalQuoted > 0 && amountReceived >= totalQuoted - 0.5));
 
   // Overall Direct Costs & Margins
   const totalPurchases = financials.totalPurchases || 0;
@@ -649,7 +649,7 @@ const QuotationInvoiceModal = ({
       if (typeof html2pdfFunc === 'function') {
         await html2pdfFunc().set(opt).from(element).save();
       } else {
-        window.print();
+        handlePrint();
       }
 
       if (typeof onQuotationSent === 'function') {
@@ -657,7 +657,7 @@ const QuotationInvoiceModal = ({
       }
     } catch (err) {
       console.error('Failed to generate PDF:', err);
-      window.print();
+      handlePrint();
     } finally {
       setDownloading(false);
     }
@@ -1225,7 +1225,7 @@ const QuotationInvoiceModal = ({
                     <span>•</span>
                     <span>Received: <strong className="text-emerald-700 font-mono">{formatCurrency(amountReceived)}</strong></span>
                     <span>•</span>
-                    <span>Balance Due: <strong className="text-amber-700 font-mono">{formatCurrency(balanceDue)}</strong></span>
+                    <span>Balance Due: <strong className={isFullyPaid ? 'text-emerald-700 font-mono' : 'text-amber-700 font-mono'}>{isFullyPaid ? '₹0 (Settled)' : formatCurrency(balanceDue)}</strong></span>
                   </div>
                   <div className="font-bold">
                     <span>Net Margin: </span>
@@ -1315,7 +1315,7 @@ const QuotationInvoiceModal = ({
                 )}
 
                 {/* Final Net Balance Due Standout Box: ONLY shown if there is an unpaid balance (hidden on Client Leads quotations) */}
-                {!isLeadQuotation && !isFullyPaid && balanceDue > 0 && (
+                {!isLeadQuotation && !isFullyPaid && balanceDue >= 0.5 && (
                   <div 
                     className="p-2.5 rounded-lg border mt-1 flex justify-between items-center"
                     style={{ backgroundColor: '#0f172a', borderColor: '#0f172a', color: '#ffffff' }}

@@ -122,12 +122,36 @@ export const printHtmlDocument = (html, { width = 1120, height = 800, onBeforePr
   };
 
   let printed = false;
-  const triggerPrint = () => {
+  let fallbackTimer = null;
+
+  const waitForAssetsAndPrint = async () => {
     if (printed) return;
     printed = true;
+    if (fallbackTimer) clearTimeout(fallbackTimer);
     try {
       const win = iframe.contentWindow;
       const doc = iframe.contentDocument || win.document;
+
+      const imgs = Array.from(doc.images || []).filter((img) => !img.complete);
+      const imgPromises = imgs.map(
+        (img) =>
+          new Promise((resolve) => {
+            const done = () => resolve();
+            img.addEventListener('load', done, { once: true });
+            img.addEventListener('error', done, { once: true });
+            setTimeout(done, 1200);
+          })
+      );
+      const fontPromise = doc.fonts?.ready ? doc.fonts.ready.catch(() => {}) : Promise.resolve();
+      await Promise.allSettled([fontPromise, ...imgPromises]);
+
+      // Allow two animation frames so newly loaded stylesheets & images settle before measuring height
+      await new Promise((resolve) =>
+        (win.requestAnimationFrame || requestAnimationFrame)(() =>
+          (win.requestAnimationFrame || requestAnimationFrame)(resolve)
+        )
+      );
+
       if (typeof onBeforePrint === 'function') {
         onBeforePrint(doc, win);
       }
@@ -139,13 +163,14 @@ export const printHtmlDocument = (html, { width = 1120, height = 800, onBeforePr
     }
   };
 
-  iframe.onload = () => setTimeout(triggerPrint, 80);
+  iframe.onload = () => setTimeout(waitForAssetsAndPrint, 60);
 
   const doc = iframe.contentDocument || iframe.contentWindow.document;
   doc.open();
   doc.write(html);
   doc.close();
-  setTimeout(triggerPrint, 220);
+  // Safety fallback only if onload fails to fire within 1800ms
+  fallbackTimer = setTimeout(waitForAssetsAndPrint, 1800);
 };
 
 /**
@@ -154,7 +179,7 @@ export const printHtmlDocument = (html, { width = 1120, height = 800, onBeforePr
  */
 export const printElementInIframe = (
   element,
-  { title = 'Document', margin = '6mm', fitOnePage = true, minFitZoom = 0.5 } = {}
+  { title = 'Document', margin = '6mm', fitOnePage = true, minFitZoom = 0.45 } = {}
 ) => {
   if (!element) {
     window.print();
@@ -172,7 +197,16 @@ export const printElementInIframe = (
   clone.style.borderRadius = '0';
   clone.style.margin = '0 auto';
   clone.style.width = '100%';
-  clone.style.maxWidth = '800px';
+  clone.style.maxWidth = '748px';
+  clone.style.height = 'auto';
+  clone.style.maxHeight = 'none';
+  clone.style.overflow = 'visible';
+
+  // Match measurement target height to A4 portrait printable area (297mm minus top/bottom margin)
+  const marginMm = parseFloat(String(margin).replace(/[^\d.]/g, '')) || 6;
+  const printableHeightPx = ((297 - marginMm * 2) * 96) / 25.4;
+  const triggerThresholdPx = Math.round(printableHeightPx - 45);
+  const targetFitPx = Math.round(printableHeightPx - 60);
 
   const html = `<!DOCTYPE html>
 <html lang="en">
@@ -194,6 +228,10 @@ ${headStyles}
     -webkit-print-color-adjust: exact;
     print-color-adjust: exact;
   }
+  .overflow-hidden, .overflow-y-auto, .overflow-x-auto {
+    overflow: visible !important;
+    max-height: none !important;
+  }
   thead { display: table-header-group; }
   tr { break-inside: avoid; page-break-inside: avoid; }
 </style>
@@ -202,15 +240,15 @@ ${headStyles}
 </html>`;
 
   printHtmlDocument(html, {
-    width: 900,
+    width: 748,
     height: 1120,
     onBeforePrint: (doc) => {
       if (!fitOnePage) return;
       const target = doc.body.firstElementChild;
       if (!target) return;
       const measuredHeight = Math.max(target.scrollHeight || 0, doc.body.scrollHeight || 0);
-      if (measuredHeight > 1030) {
-        const rawZoom = 1020 / measuredHeight;
+      if (measuredHeight > triggerThresholdPx) {
+        const rawZoom = targetFitPx / measuredHeight;
         if (rawZoom >= minFitZoom) {
           target.style.zoom = String(Number(Math.min(1, rawZoom).toFixed(3)));
         }

@@ -99,7 +99,7 @@ export const recalculateIncomeStatus = ({
   const collected = Number(totalCollected) || 0;
   const billed = Number(totalBilled) || 0;
   if (collected <= 0) return 'Pending';
-  if (billed > 0 && (billed - collected <= 0.01 || collected >= billed - 0.01)) return 'Paid';
+  if (billed > 0 && (billed - collected < 0.5 || collected >= billed - 0.5)) return 'Paid';
   if (requestedStatus === 'Paid' && billed <= 0) return 'Paid';
   return 'Partially Paid';
 };
@@ -638,12 +638,10 @@ export const syncQuotationToSales = async (job) => {
     const totalReceived = Number(job.financials?.totalAmountReceived || 0);
     const balanceDue = Number(job.financials?.balanceDue !== undefined ? job.financials.balanceDue : (totalQuotation - totalReceived));
 
-    let status = 'Pending';
-    if (totalQuotation > 0 && totalReceived >= totalQuotation) {
-      status = 'Paid';
-    } else if (totalReceived > 0) {
-      status = 'Partially Paid';
-    }
+    const status = recalculateIncomeStatus({
+      totalCollected: totalReceived,
+      totalBilled: totalQuotation
+    });
 
     const lineItems = (job.quotationItems || []).map(item => ({
       description: item.description + (item.material ? ` (${item.material})` : ''),

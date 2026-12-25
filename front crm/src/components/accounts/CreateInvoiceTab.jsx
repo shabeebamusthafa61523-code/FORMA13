@@ -485,7 +485,7 @@ const CreateInvoiceTab = () => {
         finalRecAmt = 0;
       }
 
-      if (finalRecAmt >= (grandTotal - 0.01) && grandTotal > 0) {
+      if ((grandTotal - finalRecAmt) < 0.5 && grandTotal > 0) {
         targetStatus = 'Paid';
       } else {
         targetStatus = 'Pending';
@@ -1206,7 +1206,7 @@ const CreateInvoiceTab = () => {
             igstAmount: taxCalc.igstAmount,
             totalAmount: grandTotal,
             receiptAmount: receiptAmount > 0 ? receiptAmount : grandTotal,
-            status: (receiptAmount >= (grandTotal - 0.01) && grandTotal > 0) ? 'Paid' : 'Pending',
+            status: ((grandTotal - receiptAmount) < 0.5 && grandTotal > 0) ? 'Paid' : 'Pending',
             receiptNo: receiptNo || 'F13/26-27/0001',
             receiptDate: receiptDate || date,
             lineItems,

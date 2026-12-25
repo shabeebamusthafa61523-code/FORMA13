@@ -6,6 +6,7 @@ import ConfirmModal from '../ConfirmModal';
 import html2pdf from 'html2pdf.js';
 import html2canvas from 'html2canvas';
 import { jsPDF } from 'jspdf';
+import { printElementInIframe } from '../../utils/reportExport';
 
 const PAYMENT_METHODS = ['Bank Transfer', 'Cash', 'UPI', 'Credit Card', 'Cheque', 'Other'];
 
@@ -839,7 +840,17 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
     : [{ description: title || 'Professional Services', quantity: 1, unitPrice: baseAmt, amount: baseAmt }];
 
   const handlePrint = () => {
-    window.print();
+    setIsEditingReceipt(false);
+    const docTitle = viewMode === 'receipt'
+      ? `${particularRecNo || recNo || 'REC'}_Receipt_Voucher`
+      : viewMode === 'logs'
+      ? `${invoiceNo || 'INV'}_Payment_Logs`
+      : `${invoiceNo || 'INV'}_${resolvedSourceType || 'Tax'}_Invoice`;
+    printElementInIframe(invoiceRef.current, {
+      title: docTitle,
+      margin: '6mm',
+      fitOnePage: viewMode !== 'logs'
+    });
   };
 
   const handleDownloadPdf = async () => {
@@ -1120,13 +1131,13 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
 
   const watermarkStampText = isProformaRecord
     ? 'PROFORMA'
-    : (displayBalanceDue <= 0.01 
+    : (displayBalanceDue < 0.5 
         ? 'PAID' 
         : 'UNPAID');
 
   const dynamicStatus = isProformaRecord
     ? 'Proforma'
-    : (displayBalanceDue <= 0.01
+    : (displayBalanceDue < 0.5
         ? 'Paid'
         : 'Pending');
 
@@ -1190,7 +1201,7 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            {viewMode === 'receipt' && displayBalanceDue > 0.01 && (
+            {viewMode === 'receipt' && displayBalanceDue >= 0.5 && (
               <button
                 type="button"
                 onClick={handleStartNextSettlement}
@@ -1346,7 +1357,33 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
         )}
 
         {/* Printable Document Container */}
-        <div className="flex-1 min-h-0 p-6 overflow-y-auto font-sans" ref={invoiceRef} data-pdf-container="true">
+        <div
+          id="printable-income-invoice"
+          className="flex-1 min-h-0 p-6 overflow-y-auto font-sans"
+          ref={invoiceRef}
+          data-pdf-container="true"
+        >
+          <style>{`
+            @media print {
+              body * { visibility: hidden !important; }
+              #printable-income-invoice, #printable-income-invoice * { visibility: visible !important; }
+              #printable-income-invoice {
+                position: absolute !important;
+                left: 0 !important;
+                top: 0 !important;
+                width: 100% !important;
+                max-height: none !important;
+                overflow: visible !important;
+                margin: 0 !important;
+                padding: 12px 16px !important;
+                background: #ffffff !important;
+              }
+              @page {
+                size: A4 portrait;
+                margin: 6mm;
+              }
+            }
+          `}</style>
           {/* ─────────────────────────────────────────────────────────────
               VIEW MODE: RECEIPT VOUCHER (CLEAN LIGHT MINIMAL STRUCTURE)
              ───────────────────────────────────────────────────────────── */}
@@ -1363,8 +1400,8 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
                     position: 'absolute',
                     top: '24px',
                     right: '32px',
-                    border: `2.5px solid ${displayBalanceDue === 0 ? '#1e293b' : '#64748b'}`,
-                    color: displayBalanceDue === 0 ? '#0f172a' : '#475569',
+                    border: `2.5px solid ${displayBalanceDue < 0.5 ? '#1e293b' : '#64748b'}`,
+                    color: displayBalanceDue < 0.5 ? '#0f172a' : '#475569',
                     backgroundColor: 'rgba(248, 250, 252, 0.95)',
                     fontSize: '13px',
                     fontWeight: '900',
@@ -1449,7 +1486,7 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
                     </p>
                     <p className="text-[10.5px] flex justify-between" style={{ color: '#475569' }}>
                       <span>Balance Remaining:</span>
-                      <strong className="font-mono font-bold" style={{ color: displayBalanceDue > 0 ? '#b45309' : '#0f172a' }}>₹{Math.round(displayBalanceDue).toLocaleString('en-IN')}</strong>
+                      <strong className="font-mono font-bold" style={{ color: displayBalanceDue >= 0.5 ? '#b45309' : '#0f172a' }}>₹{Math.round(displayBalanceDue).toLocaleString('en-IN')}</strong>
                     </p>
                   </div>
                 </div>
@@ -1942,7 +1979,7 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
                 })}
 
                 {/* Entry 3: Status Summary Entry */}
-                {displayBalanceDue <= 0.01 && displayPaidAmt > 0 ? (
+                {displayBalanceDue < 0.5 && displayPaidAmt > 0 ? (
                   <div className="relative pl-6">
                     <div className="absolute -left-[9px] top-0 w-4 h-4 rounded-full bg-emerald-600 ring-4 ring-emerald-100 flex items-center justify-center">
                       <div className="w-1.5 h-1.5 bg-white rounded-full" />
@@ -1955,7 +1992,7 @@ const IncomeInvoiceModal = ({ isOpen, onClose, incomeRecord, initialMode = 'invo
                       <p className="text-[11px] text-emerald-800 mt-0.5">All billed payments have been received and verified.</p>
                     </div>
                   </div>
-                ) : displayBalanceDue > 0 && displayPaidAmt > 0 ? (
+                ) : displayBalanceDue >= 0.5 && displayPaidAmt > 0 ? (
                   <div className="relative pl-6">
                     <div className="absolute -left-[9px] top-0 w-4 h-4 rounded-full bg-amber-500 ring-4 ring-amber-100 flex items-center justify-center">
                       <div className="w-1.5 h-1.5 bg-white rounded-full" />

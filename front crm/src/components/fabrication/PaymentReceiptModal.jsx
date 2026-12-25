@@ -162,7 +162,7 @@ const PaymentReceiptModal = ({
     ? Number(financials.balanceDue)
     : Math.max(0, totalQuotationValue - totalPaidToDate);
 
-  const isFullyPaid = balanceDue <= 0.01 && totalQuotationValue > 0;
+  const isFullyPaid = balanceDue < 0.5 && totalQuotationValue > 0;
 
   // Work Scope / Line Items Summary
   const lineItems = (resolvedJob.quotationItems || incomeRecord?.lineItems || []);
@@ -294,11 +294,11 @@ const PaymentReceiptModal = ({
           await html2pdfFunc().set(opt).from(element).save();
           if (showToast) showToast(`Downloaded ${filename} successfully!`, 'success');
         } else {
-          window.print();
+          handlePrint();
         }
       } catch (fallbackErr) {
         console.error('All PDF export failed:', fallbackErr);
-        window.print();
+        handlePrint();
       }
     } finally {
       setDownloading(false);

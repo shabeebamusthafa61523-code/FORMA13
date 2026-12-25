@@ -1756,7 +1756,7 @@ const IncomeTab = ({ mode = 'sales' }) => {
                         }
 
                         const balDue = Math.max(0, netPayable - paidAmt);
-                        const isFullyPaid = balDue <= 0.01 || recStatus === 'paid' || recStatus === 'completed';
+                        const isFullyPaid = balDue < 0.5 || recStatus === 'paid' || recStatus === 'completed';
                         const isPartiallyPaid = !isFullyPaid && (paidAmt > 0 || recStatus === 'partially paid');
 
                         return (
@@ -1802,7 +1802,7 @@ const IncomeTab = ({ mode = 'sales' }) => {
                               Paid: ₹{Math.round(paidAmt).toLocaleString('en-IN')}
                             </div>
 
-                            {balDue > 0.01 && (
+                            {balDue >= 0.5 && (
                               <div className="text-[10px] font-bold text-amber-600 dark:text-amber-400">
                                 Due: ₹{Math.round(balDue).toLocaleString('en-IN')}
                               </div>
