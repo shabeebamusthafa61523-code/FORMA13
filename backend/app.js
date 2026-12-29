@@ -1,5 +1,6 @@
 import 'dotenv/config';
 import express from 'express';
+import compression from 'compression';
 import mongoose from 'mongoose';
 import cors from 'cors';
 import path from 'path';
@@ -70,10 +71,11 @@ app.use(cors({
 
 app.options('*', cors());
 
-// 2. Parsers Middleware
-app.use(express.json({ limit: '10mb' }));
-app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+// 2. Compression & Parsers Middleware
 
+
+
+app.use(compression());
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ limit: '50mb', extended: true }));
 

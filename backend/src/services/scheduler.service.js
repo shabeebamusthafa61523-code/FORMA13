@@ -6,6 +6,7 @@ import notificationService, { sendNotification } from './notification.service.js
 // import { payrollService } from './payroll.service.js'; // Service file not found - wrapped in try-catch
 import { calendarReminderService } from './calendarReminder.service.js';
 import Task from '../models/task.model.js';
+import { autoLockCompletedFabricationJobs } from './fabricationAccountsSync.service.js';
 import logger from '../utils/logger.util.js';
 
 const TIMEZONE = 'Asia/Kolkata'; // Operational IST Timezone
@@ -267,6 +268,20 @@ export const schedulerService = {
       }
     }, { scheduled: true, timezone: TIMEZONE });
     activeJobs.push(calendarReminderJob);
+
+    // 9. Daily at 2:30 AM IST: Lock completed & settled client jobs (30+ days old) to Read-Only Archive
+    const archiveLockJob = cron.schedule('30 2 * * *', async () => {
+      logger.info('⏰ CRON TRIGGERED: Auto-Lock Completed Workspace Jobs (2:30 AM IST)');
+      try {
+        const result = await autoLockCompletedFabricationJobs({ throttleMs: 0 });
+        if (result?.lockedCount > 0) {
+          logger.info(`🔒 Archived ${result.lockedCount} completed & settled fabrication jobs to Read-Only mode.`);
+        }
+      } catch (err) {
+        logger.error(`❌ Cron Job: Auto-Lock Completed Jobs failed: ${err.message}`);
+      }
+    }, { scheduled: true, timezone: TIMEZONE });
+    activeJobs.push(archiveLockJob);
 
     logger.info(`⏰ SchedulerService: Registered and started ${activeJobs.length} active cron jobs.`);
   },

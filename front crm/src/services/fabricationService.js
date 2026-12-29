@@ -55,6 +55,15 @@ export const deleteFabricationJob = async (id) => {
   return response.data;
 };
 
+export const toggleFabricationJobReadOnly = async (id, isReadOnly) => {
+  const response = await axios.patch(
+    `${getBaseUrl()}/jobs/${id}/read-only`,
+    { isReadOnly: Boolean(isReadOnly) },
+    getAuthHeaders()
+  );
+  return response.data;
+};
+
 // 2. Quotation Items CRUD
 export const addQuotationItem = async (jobId, itemData) => {
   const response = await axios.post(`${getBaseUrl()}/jobs/${jobId}/quotation-items`, itemData, getAuthHeaders());

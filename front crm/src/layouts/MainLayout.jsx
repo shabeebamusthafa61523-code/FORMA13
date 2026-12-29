@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { Suspense } from 'react';
 import Sidebar from '../components/Sidebar';
 import Navbar from '../components/Navbar';
 import { useLocation } from 'react-router-dom';
@@ -69,7 +69,9 @@ const MainLayout = ({ children }) => {
       />
 
       <main className={`pt-20 pb-8 px-3.5 sm:px-6 w-full max-w-full overflow-x-hidden min-h-screen print:min-h-0 print:pt-0 print:pb-0 print:px-0 print:pl-0 print:overflow-visible transition-all duration-200 ${sidebarCollapsed ? 'lg:pl-24' : 'lg:pl-70'}`}>
-        {children}
+        <Suspense fallback={<div className="min-h-[60vh] flex items-center justify-center"><div className="w-8 h-8 rounded-full border-4 border-indigo-600 border-t-transparent animate-spin" /></div>}>
+          {children}
+        </Suspense>
       </main>
 
       <div className="print:hidden">

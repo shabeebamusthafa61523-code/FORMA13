@@ -170,6 +170,10 @@ const fabricationJobSchema = new mongoose.Schema({
   },
   startDate: { type: Date, default: Date.now },
   deliveryDate: { type: Date },
+  completedAt: { type: Date, default: null },
+  isReadOnly: { type: Boolean, default: false },
+  readOnlyAt: { type: Date, default: null },
+  autoLockExempt: { type: Boolean, default: false },
 
   // Line items
   quotationItems: [quotationItemSchema],
@@ -359,12 +363,16 @@ fabricationJobSchema.methods.recalculateFinancials = function () {
 // Pre-save hook to ensure financials are always up-to-date
 fabricationJobSchema.pre('save', function () {
   this.recalculateFinancials();
+  if (this.status === 'Completed' && !this.completedAt) {
+    this.completedAt = this.deliveryDate || new Date();
+  }
 });
 
 fabricationJobSchema.index({ startDate: -1 });
 fabricationJobSchema.index({ createdAt: -1 });
 fabricationJobSchema.index({ startDate: -1, createdAt: -1 });
 fabricationJobSchema.index({ status: 1, startDate: -1, createdAt: -1 });
+fabricationJobSchema.index({ isReadOnly: 1, startDate: -1, createdAt: -1 });
 const FabricationJob = mongoose.model('FabricationJob', fabricationJobSchema);
 
 export default FabricationJob;

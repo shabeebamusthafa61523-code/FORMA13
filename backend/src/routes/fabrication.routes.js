@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import protectRoute from '../middleware/auth.middleware.js';
+import protectRoute, { requireRole } from '../middleware/auth.middleware.js';
 import * as fabricationController from '../controllers/fabrication.controller.js';
 
 const router = Router();
@@ -13,6 +13,7 @@ router.post('/jobs', fabricationController.createFabricationJob);
 router.get('/jobs/:id', fabricationController.getFabricationJobById);
 router.get('/client/:clientId', fabricationController.getOrCreateClientJob);
 router.put('/jobs/:id', fabricationController.updateFabricationJob);
+router.patch('/jobs/:id/read-only', requireRole(['admin']), fabricationController.toggleFabricationJobReadOnly);
 router.delete('/jobs/:id', fabricationController.deleteFabricationJob);
 
 // 2. Quotation Line Items CRUD & Overall Discount

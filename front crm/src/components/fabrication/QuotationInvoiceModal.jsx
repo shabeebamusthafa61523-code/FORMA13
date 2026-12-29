@@ -212,8 +212,8 @@ const QuotationInvoiceModal = ({
       localStorage.setItem(LOCAL_STORAGE_TERMS_KEY, JSON.stringify(normalized));
     } catch (e) {}
 
-    // If active job exists, save snapshot to this job in DB
-    if (job?._id) {
+    // If active writable job exists, save snapshot to this job in DB
+    if (job?._id && !job?.isReadOnly) {
       updateJobTerms(job._id, normalized).catch(err => {
         console.warn('Failed to sync terms snapshot to job:', err);
       });
@@ -696,6 +696,7 @@ const QuotationInvoiceModal = ({
 
           <div className="flex items-center flex-wrap gap-2">
             {/* Manage Terms & Conditions Toggle Button */}
+            {!job?.isReadOnly && (
             <button
               type="button"
               onClick={() => setIsManagingTerms(!isManagingTerms)}
@@ -715,6 +716,7 @@ const QuotationInvoiceModal = ({
               </span>
               {isManagingTerms ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
             </button>
+            )}
 
             {/* Edit Invoice Date */}
             <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-xs font-semibold shadow-xs">

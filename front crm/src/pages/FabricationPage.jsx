@@ -6,12 +6,13 @@ import {
   DollarSign, RefreshCw, X, TrendingUp, Building2,
   ShoppingCart, Users, CreditCard, FileText, Receipt,
   Filter, SlidersHorizontal, ArrowUpDown, ChevronRight,
-  ExternalLink
+  ExternalLink, Lock, LockOpen, Archive
 } from 'lucide-react';
 import { 
   getFabricationJobs, 
   createFabricationJob, 
-  deleteFabricationJob 
+  deleteFabricationJob,
+  toggleFabricationJobReadOnly
 } from '../services/fabricationService';
 import { getClients } from '../services/clientService';
 import { useToast } from '../components/ToastProvider';
@@ -50,8 +51,26 @@ const FabricationPage = () => {
   const navigate = useNavigate();
   const { showToast } = useToast();
 
-  // Active Main Sub-Tab ('jobs' | 'purchases' | 'wages' | 'site-expenses' | 'payments')
+  // Active Main Sub-Tab ('jobs' | 'archive' | 'purchases' | 'wages' | 'site-expenses' | 'payments')
   const [activeMainTab, setActiveMainTab] = useState('jobs');
+  const [togglingLockId, setTogglingLockId] = useState(null);
+
+  const canManageArchiveLock = useMemo(() => {
+    try {
+      const u = JSON.parse(localStorage.getItem('user') || '{}');
+      const role = String(u?.role || '').toLowerCase().trim();
+      const roleId = String(u?.role_id || u?.roleId || '').trim();
+      return Boolean(
+        u?.isSuperAdmin ||
+        u?.is_super_admin ||
+        ['0', '1', '2'].includes(roleId) ||
+        ['superadmin', 'super admin', 'admin', 'md', 'coo'].includes(role) ||
+        role.includes('super')
+      );
+    } catch {
+      return false;
+    }
+  }, []);
 
   const [jobs, setJobs] = useState([]);
   const [currentPage, setCurrentPage] = useState(1);
@@ -59,6 +78,8 @@ const FabricationPage = () => {
   const [totalJobs, setTotalJobs] = useState(0);
   const [metrics, setMetrics] = useState({
     totalJobs: 0,
+    activeJobsCount: 0,
+    archivedJobs: 0,
     activeJobs: 0,
     completedJobs: 0,
     totalQuoted: 0,
@@ -138,6 +159,7 @@ const FabricationPage = () => {
   }, [search]);
 
   // 1. Fetch Paginated Jobs (Page 1 first, lightweight summaryOnly payload)
+  const listArchiveFilter = activeMainTab === 'archive' ? 'readonly' : 'active';
   const fetchJobs = useCallback(async () => {
     setLoading(true);
     try {
@@ -145,6 +167,7 @@ const FabricationPage = () => {
         search: debouncedSearch,
         status: statusFilter,
         amountStatus: amountStatusFilter !== 'All' ? amountStatusFilter : undefined,
+        archiveFilter: listArchiveFilter,
         page: currentPage,
         limit: itemsPerPage,
         summaryOnly: true
@@ -168,7 +191,31 @@ const FabricationPage = () => {
     } finally {
       setLoading(false);
     }
-  }, [debouncedSearch, statusFilter, amountStatusFilter, currentPage, itemsPerPage, showToast]);
+  }, [debouncedSearch, statusFilter, amountStatusFilter, listArchiveFilter, currentPage, itemsPerPage, showToast]);
+
+  const handleToggleJobReadOnly = async (targetJob, nextReadOnly, e) => {
+    if (e) e.stopPropagation();
+    if (!targetJob?._id) return;
+    setTogglingLockId(targetJob._id);
+    try {
+      const res = await toggleFabricationJobReadOnly(targetJob._id, nextReadOnly);
+      if (res && res.success) {
+        showToast(
+          nextReadOnly
+            ? `${targetJob.clientName} moved to Read-Only Archive`
+            : `${targetJob.clientName} unlocked to Active Workspace`,
+          'success'
+        );
+        fetchJobs();
+      } else {
+        showToast(res?.message || 'Failed to update archive status', 'error');
+      }
+    } catch (err) {
+      showToast(err?.response?.data?.message || 'Failed to update archive status', 'error');
+    } finally {
+      setTogglingLockId(null);
+    }
+  };
 
   // 2. Lazy-load Sub-Tabs Data (Purchases, Wages, Site Expenses, Payments) only when needed
   const fetchAllJobsData = useCallback(async () => {
@@ -196,7 +243,7 @@ const FabricationPage = () => {
   }, [fetchJobs]);
 
   useEffect(() => {
-    if (activeMainTab !== 'jobs' && (!allJobsLoaded || subTabsStale)) {
+    if (!['jobs', 'archive'].includes(activeMainTab) && (!allJobsLoaded || subTabsStale)) {
       fetchAllJobsData();
     }
   }, [activeMainTab, allJobsLoaded, subTabsStale, fetchAllJobsData]);
@@ -644,7 +691,10 @@ const FabricationPage = () => {
       ────────────────────────────────────────────────────────────────────────── */}
       <div className="flex items-center gap-2 overflow-x-auto pb-1 scrollbar-none border-b border-slate-200 dark:border-slate-800">
         <button
-          onClick={() => setActiveMainTab('jobs')}
+          onClick={() => {
+            setActiveMainTab('jobs');
+            setCurrentPage(1);
+          }}
           className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
             activeMainTab === 'jobs'
               ? 'bg-indigo-600 text-white shadow-xs'
@@ -652,7 +702,29 @@ const FabricationPage = () => {
           }`}
         >
           <Hammer size={15} />
-          <span>Workspace Jobs ({metrics.totalJobs})</span>
+          <span>Workspace Jobs ({metrics.activeJobsCount ?? metrics.totalJobs})</span>
+        </button>
+
+        <button
+          onClick={() => {
+            setActiveMainTab('archive');
+            setCurrentPage(1);
+          }}
+          className={`flex items-center gap-2 px-4 py-2.5 rounded-xl text-xs font-bold transition-all cursor-pointer whitespace-nowrap ${
+            activeMainTab === 'archive'
+              ? 'bg-slate-800 text-white shadow-xs dark:bg-amber-600'
+              : 'bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 border border-slate-200/80 dark:border-slate-800 hover:bg-slate-50 dark:hover:bg-slate-800'
+          }`}
+        >
+          <Archive size={15} />
+          <span>Archive (Read-Only)</span>
+          <span className={`text-[10px] px-2 py-0.5 rounded-md font-mono ${
+            activeMainTab === 'archive'
+              ? 'bg-slate-700 text-amber-300 dark:bg-amber-700 dark:text-white'
+              : 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300'
+          }`}>
+            {metrics.archivedJobs || 0}
+          </span>
         </button>
 
         <button
@@ -725,10 +797,21 @@ const FabricationPage = () => {
       </div>
 
       {/* ──────────────────────────────────────────────────────────────────────────
-          TAB 1: WORKSPACE JOBS LEDGER (DEFAULT)
+          TAB 1 / TAB 6: WORKSPACE JOBS LEDGER & READ-ONLY ARCHIVE
       ────────────────────────────────────────────────────────────────────────── */}
-      {activeMainTab === 'jobs' && (
+      {(activeMainTab === 'jobs' || activeMainTab === 'archive') && (
         <div className="space-y-4">
+          {activeMainTab === 'archive' && (
+            <div className="p-3.5 rounded-2xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2.5 text-amber-900 dark:text-amber-200 font-semibold">
+                <Lock size={16} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                <span>
+                  Read-Only Archive: Completed &amp; settled client work (30+ days old) automatically moves here to protect closed books. Totals remain included in Workspace KPIs and P&amp;L.
+                </span>
+              </div>
+            </div>
+          )}
+
           {/* Search and Status Filters */}
           <div className="flex flex-col sm:flex-row items-center justify-between gap-3 bg-white dark:bg-slate-900 p-3 rounded-2xl border border-slate-200 dark:border-slate-800">
             <div className="relative w-full sm:w-80">
@@ -785,23 +868,27 @@ const FabricationPage = () => {
           ) : jobs.length === 0 ? (
             <div className="h-64 flex flex-col items-center justify-center text-center p-6 bg-white dark:bg-slate-900 rounded-2xl border border-dashed border-slate-300 dark:border-slate-800">
               <div className="w-12 h-12 rounded-full bg-indigo-50 dark:bg-indigo-950/40 text-indigo-600 flex items-center justify-center mb-3">
-                <Hammer size={24} />
+                {activeMainTab === 'archive' ? <Archive size={24} /> : <Hammer size={24} />}
               </div>
               <h3 className="text-base font-semibold text-slate-900 dark:text-white mb-1">
-                No workspace jobs found
+                {activeMainTab === 'archive' ? 'No archived read-only projects' : 'No workspace jobs found'}
               </h3>
               <p className="text-sm text-slate-500 max-w-sm mb-4">
-                {search || statusFilter !== 'All' 
-                  ? 'Try modifying your search or filter criteria.' 
-                  : 'Create your first client project to start managing quotations, wages, and materials.'}
+                {activeMainTab === 'archive'
+                  ? 'Completed and fully settled projects older than 30 days will appear here automatically.'
+                  : (search || statusFilter !== 'All' || amountStatusFilter !== 'All'
+                      ? 'Try modifying your search or filter criteria.'
+                      : 'Create your first client project to start managing quotations, wages, and materials.')}
               </p>
-              <button
-                onClick={() => setIsCreateOpen(true)}
-                className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-medium shadow-xs transition-colors cursor-pointer"
-              >
-                <Plus size={16} />
-                <span>Create New Job</span>
-              </button>
+              {activeMainTab === 'jobs' && (
+                <button
+                  onClick={() => setIsCreateOpen(true)}
+                  className="flex items-center gap-2 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-sm font-medium shadow-xs transition-colors cursor-pointer"
+                >
+                  <Plus size={16} />
+                  <span>Create New Job</span>
+                </button>
+              )}
             </div>
           ) : (
             <div className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-xs overflow-hidden">
@@ -860,6 +947,15 @@ const FabricationPage = () => {
                                     {clientAmountStatus}
                                   </span>
                                 )}
+                                {job.isReadOnly && (
+                                  <span
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold bg-slate-200/80 text-slate-700 dark:bg-slate-800 dark:text-slate-300 border border-slate-300 dark:border-slate-700"
+                                    title="Locked in Read-Only Archive"
+                                  >
+                                    <Lock size={10} />
+                                    Read-Only
+                                  </span>
+                                )}
                               </div>
                               {job.clientPhone && (
                                 <div className="text-xs text-slate-500 font-medium mt-0.5">
@@ -914,13 +1010,35 @@ const FabricationPage = () => {
                               >
                                 <ArrowRight size={18} />
                               </button>
-                              <button
-                                onClick={(e) => promptDeleteJob(job, e)}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors cursor-pointer"
-                                title="Delete Job"
-                              >
-                                <Trash2 size={16} />
-                              </button>
+                              {canManageArchiveLock && job.isReadOnly && (
+                                <button
+                                  onClick={(e) => handleToggleJobReadOnly(job, false, e)}
+                                  disabled={togglingLockId === job._id}
+                                  className="p-1.5 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                  title="Unlock to Active Workspace"
+                                >
+                                  <LockOpen size={16} />
+                                </button>
+                              )}
+                              {canManageArchiveLock && !job.isReadOnly && (job.status === 'Completed' || clientAmountStatus === 'Completed') && (fin.balanceDue || 0) < 0.5 && (fin.totalPurchaseCredit || 0) <= 0 && (fin.totalWagePendingCredit || 0) <= 0 && (
+                                <button
+                                  onClick={(e) => handleToggleJobReadOnly(job, true, e)}
+                                  disabled={togglingLockId === job._id}
+                                  className="p-1.5 text-slate-400 hover:text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/40 rounded-lg transition-colors cursor-pointer disabled:opacity-50"
+                                  title="Move to Read-Only Archive"
+                                >
+                                  <Lock size={15} />
+                                </button>
+                              )}
+                              {!job.isReadOnly && (
+                                <button
+                                  onClick={(e) => promptDeleteJob(job, e)}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition-colors cursor-pointer"
+                                  title="Delete Job"
+                                >
+                                  <Trash2 size={16} />
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>

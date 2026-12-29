@@ -5,11 +5,12 @@ import {
   FileText, Plus, ChevronRight, Edit, Hammer, CreditCard,
   CheckCircle2, AlertCircle, TrendingUp, Loader2, DollarSign,
   ShoppingCart, Users, Trash2, Edit3, X, Calendar, Clock, Printer,
-  ChevronDown, ChevronUp, Layers, Download, Percent, MessageCircle
+  ChevronDown, ChevronUp, Layers, Download, Percent, MessageCircle, Lock, LockOpen
 } from 'lucide-react';
 import { getClientById } from '../services/clientService';
 import { 
   getOrCreateClientJob,
+  toggleFabricationJobReadOnly,
   addQuotationItem,
   updateQuotationItem,
   deleteQuotationItem,
@@ -142,7 +143,50 @@ const ClientDetailsPage = () => {
   const [clientData, setClientData] = useState(null);
   const [job, setJob] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [togglingReadOnly, setTogglingReadOnly] = useState(false);
   const [editClientOpen, setEditClientOpen] = useState(false);
+
+  const isReadOnlyJob = Boolean(job?.isReadOnly);
+
+  const canManageArchiveLock = useMemo(() => {
+    try {
+      const u = JSON.parse(localStorage.getItem('user') || '{}');
+      const role = String(u?.role || '').toLowerCase().trim();
+      const roleId = String(u?.role_id || u?.roleId || '').trim();
+      return Boolean(
+        u?.isSuperAdmin ||
+        u?.is_super_admin ||
+        ['0', '1', '2'].includes(roleId) ||
+        ['superadmin', 'super admin', 'admin', 'md', 'coo'].includes(role) ||
+        role.includes('super')
+      );
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleToggleReadOnlyLock = async (nextReadOnly) => {
+    if (!job?._id) return;
+    setTogglingReadOnly(true);
+    try {
+      const res = await toggleFabricationJobReadOnly(job._id, nextReadOnly);
+      if (res && res.success && res.data) {
+        setJob(res.data);
+        showToast(
+          nextReadOnly
+            ? 'Project moved to Read-Only Archive'
+            : 'Project unlocked for editing',
+          'success'
+        );
+      } else {
+        showToast(res?.message || 'Failed to update archive lock', 'error');
+      }
+    } catch (err) {
+      showToast(err?.response?.data?.message || 'Failed to update archive lock', 'error');
+    } finally {
+      setTogglingReadOnly(false);
+    }
+  };
 
   // Staff members for employee selection dropdown
   const [employees, setEmployees] = useState([]);
@@ -1049,6 +1093,35 @@ const ClientDetailsPage = () => {
           </button>
         </div>
       </div>
+
+      {isReadOnlyJob && (
+        <div className="p-4 rounded-2xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3 text-xs text-amber-900 dark:text-amber-200">
+            <div className="p-2 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 shrink-0">
+              <Lock size={16} />
+            </div>
+            <div>
+              <p className="font-bold">
+                Read-Only Archive Mode {job?.readOnlyAt ? `(Archived on ${formatDate(job.readOnlyAt)})` : ''}
+              </p>
+              <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80 mt-0.5">
+                This completed &amp; settled project is locked in Read-Only Archive. Unlock as Admin to make changes.
+              </p>
+            </div>
+          </div>
+          {canManageArchiveLock && (
+            <button
+              type="button"
+              onClick={() => handleToggleReadOnlyLock(false)}
+              disabled={togglingReadOnly}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs transition cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              <LockOpen size={14} />
+              <span>{togglingReadOnly ? 'Unlocking...' : 'Admin Unlock'}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 2. Client Identity Header */}
       <div className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-6">

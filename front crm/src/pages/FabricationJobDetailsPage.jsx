@@ -5,11 +5,13 @@ import {
   ShoppingCart, DollarSign, CheckCircle2, AlertCircle, Clock, 
   MapPin, Phone, Mail, FileText, Printer, Loader2, Save, X,
   CreditCard, ChevronRight, ChevronDown, Download, Percent, Receipt,
-  Layers, ListPlus, CornerDownRight, Check, MessageCircle
+  Layers, ListPlus, CornerDownRight, Check, MessageCircle, Lock, LockOpen
 } from 'lucide-react';
 import { 
   getFabricationJobById,
   updateFabricationJob,
+  deleteFabricationJob,
+  toggleFabricationJobReadOnly,
   addQuotationItem,
   updateQuotationItem,
   deleteQuotationItem,
@@ -151,6 +153,49 @@ const FabricationJobDetailsPage = () => {
 
   const [job, setJob] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [togglingReadOnly, setTogglingReadOnly] = useState(false);
+
+  const isReadOnlyJob = Boolean(job?.isReadOnly);
+
+  const canManageArchiveLock = useMemo(() => {
+    try {
+      const u = JSON.parse(localStorage.getItem('user') || '{}');
+      const role = String(u?.role || '').toLowerCase().trim();
+      const roleId = String(u?.role_id || u?.roleId || '').trim();
+      return Boolean(
+        u?.isSuperAdmin ||
+        u?.is_super_admin ||
+        ['0', '1', '2'].includes(roleId) ||
+        ['superadmin', 'super admin', 'admin', 'md', 'coo'].includes(role) ||
+        role.includes('super')
+      );
+    } catch {
+      return false;
+    }
+  }, []);
+
+  const handleToggleReadOnlyLock = async (nextReadOnly) => {
+    if (!job?._id) return;
+    setTogglingReadOnly(true);
+    try {
+      const res = await toggleFabricationJobReadOnly(job._id, nextReadOnly);
+      if (res && res.success && res.data) {
+        setJob(res.data);
+        showToast(
+          nextReadOnly
+            ? 'Project moved to Read-Only Archive'
+            : 'Project unlocked for editing',
+          'success'
+        );
+      } else {
+        showToast(res?.message || 'Failed to update archive lock', 'error');
+      }
+    } catch (err) {
+      showToast(err?.response?.data?.message || 'Failed to update archive lock', 'error');
+    } finally {
+      setTogglingReadOnly(false);
+    }
+  };
 
   // Staff members for employee selection dropdown
   const [employees, setEmployees] = useState([]);
@@ -490,8 +535,10 @@ const FabricationJobDetailsPage = () => {
     return DEFAULT_VENDORS;
   });
 
-  // Live sync configuration lists from MongoDB on mount
+  // Live sync configuration lists from MongoDB only when job is writable (skipped in Read-Only Archive for speed)
+  const configLoadedRef = React.useRef(false);
   useEffect(() => {
+    if (!job || job.isReadOnly || configLoadedRef.current) return;
     let isMounted = true;
     const fetchLiveConfig = async () => {
       try {
@@ -503,6 +550,7 @@ const FabricationJobDetailsPage = () => {
           getFabricationExpenseCategories()
         ]);
         if (!isMounted) return;
+        configLoadedRef.current = true;
         if (matRes.status === 'fulfilled' && matRes.value?.success && Array.isArray(matRes.value.data)) {
           setMaterialsList(matRes.value.data.map(m => m.name));
         }
@@ -524,7 +572,7 @@ const FabricationJobDetailsPage = () => {
     };
     fetchLiveConfig();
     return () => { isMounted = false; };
-  }, []);
+  }, [job?._id, job?.isReadOnly]);
 
   const openItemDescriptionModal = () => {
     setDescVendorModalTab('descriptions');
@@ -698,9 +746,15 @@ const FabricationJobDetailsPage = () => {
 
   useEffect(() => {
     fetchJob();
+  }, [fetchJob]);
+
+  const supportListsLoadedRef = React.useRef(false);
+  useEffect(() => {
+    if (!job || job.isReadOnly || supportListsLoadedRef.current) return;
+    supportListsLoadedRef.current = true;
     fetchEmployees();
     fetchVendorsWithBalances();
-  }, [fetchJob, fetchEmployees, fetchVendorsWithBalances]);
+  }, [job?._id, job?.isReadOnly, fetchEmployees, fetchVendorsWithBalances]);
 
   useEffect(() => {
     if (job?.quotationDiscount) {
@@ -1630,15 +1684,65 @@ const FabricationJobDetailsPage = () => {
             <Printer size={14} />
             <span>Print Ledger</span>
           </button>
-          <button
-            onClick={() => setIsEditJobOpen(true)}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-700 transition-all cursor-pointer shadow-xs"
-          >
-            <Edit3 className="w-3.5 h-3.5" />
-            <span>Edit Job Info</span>
-          </button>
+          {!isReadOnlyJob ? (
+            <>
+              {canManageArchiveLock && (job.status === 'Completed' || job.client?.amountStatus === 'Completed') && (fin.balanceDue || 0) < 0.5 && (fin.totalPurchaseCredit || 0) <= 0 && (fin.totalWagePendingCredit || 0) <= 0 && (
+                <button
+                  type="button"
+                  onClick={() => handleToggleReadOnlyLock(true)}
+                  disabled={togglingReadOnly}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 text-xs font-bold hover:bg-amber-100 transition-all cursor-pointer shadow-xs disabled:opacity-50"
+                  title="Move this settled completed project to Read-Only Archive"
+                >
+                  <Lock className="w-3.5 h-3.5" />
+                  <span>{togglingReadOnly ? 'Locking...' : 'Archive (Read-Only)'}</span>
+                </button>
+              )}
+              <button
+                onClick={() => setIsEditJobOpen(true)}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold hover:bg-slate-100 dark:hover:bg-slate-700 transition-all cursor-pointer shadow-xs"
+              >
+                <Edit3 className="w-3.5 h-3.5" />
+                <span>Edit Job Info</span>
+              </button>
+            </>
+          ) : (
+            <span className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-amber-100 dark:bg-amber-950/60 border border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200 text-xs font-bold">
+              <Lock className="w-3.5 h-3.5" />
+              <span>Read-Only Archive</span>
+            </span>
+          )}
         </div>
       </div>
+
+      {isReadOnlyJob && (
+        <div className="p-4 rounded-2xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-start sm:items-center gap-3 text-xs text-amber-900 dark:text-amber-200">
+            <div className="p-2 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-700 dark:text-amber-300 shrink-0">
+              <Lock size={16} />
+            </div>
+            <div>
+              <p className="font-bold">
+                Read-Only Archive Mode {job.readOnlyAt ? `(Archived on ${formatDate(job.readOnlyAt)})` : ''}
+              </p>
+              <p className="text-[11px] text-amber-800/80 dark:text-amber-300/80 mt-0.5">
+                Completed &amp; settled projects older than 30 days are locked to prevent accidental edits. Viewing, Quotation PDF, Print, and Payment Receipts remain available.
+              </p>
+            </div>
+          </div>
+          {canManageArchiveLock && (
+            <button
+              type="button"
+              onClick={() => handleToggleReadOnlyLock(false)}
+              disabled={togglingReadOnly}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold shadow-xs transition cursor-pointer shrink-0 disabled:opacity-50"
+            >
+              <LockOpen size={14} />
+              <span>{togglingReadOnly ? 'Unlocking...' : 'Admin Unlock'}</span>
+            </button>
+          )}
+        </div>
+      )}
 
       {/* 2. Client Identity Header */}
       {(() => {
@@ -1830,7 +1934,8 @@ const FabricationJobDetailsPage = () => {
         </div>
 
         {/* INLINE QUICK-ADD FORM FOR QUOTATION */}
-        <form onSubmit={handleSaveQuotationItem} className="p-4 bg-slate-50/80 dark:bg-slate-800/50 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 space-y-3">
+        {!isReadOnlyJob && (
+          <form onSubmit={handleSaveQuotationItem} className="p-4 bg-slate-50/80 dark:bg-slate-800/50 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 space-y-3">
           <div className="flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-300">
             <span className="flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400">
               <Plus size={15} />
@@ -1975,6 +2080,7 @@ const FabricationJobDetailsPage = () => {
             </div>
           </div>
         </form>
+        )}
 
         {/* QUOTATION TABLE */}
         {quotationCount === 0 ? (
@@ -2077,22 +2183,28 @@ const FabricationJobDetailsPage = () => {
                             {formatCurrency(item.amount)}
                           </td>
                           <td className="py-3 px-4 text-center">
-                            <div className="flex items-center justify-center gap-1.5">
-                              <button
-                                onClick={() => openEditQuotationModal(item)}
-                                className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                title="Edit Item"
-                              >
-                                <Edit3 size={14} />
-                              </button>
-                              <button
-                                onClick={() => promptDeleteQuotationItem(item)}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                title="Delete Item"
-                              >
-                                <Trash2 size={14} />
-                              </button>
-                            </div>
+                            {!isReadOnlyJob ? (
+                              <div className="flex items-center justify-center gap-1.5">
+                                <button
+                                  onClick={() => openEditQuotationModal(item)}
+                                  className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                  title="Edit Item"
+                                >
+                                  <Edit3 size={14} />
+                                </button>
+                                <button
+                                  onClick={() => promptDeleteQuotationItem(item)}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                  title="Delete Item"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </div>
+                            ) : (
+                              <span className="text-[10px] font-bold text-slate-400 inline-flex items-center gap-1">
+                                <Lock size={11} /> Locked
+                              </span>
+                            )}
                           </td>
                         </tr>
 
@@ -2163,14 +2275,16 @@ const FabricationJobDetailsPage = () => {
                                               {formatCurrency(sub.price)}
                                             </td>
                                             <td className="py-2 px-3 text-center">
-                                              <button
-                                                type="button"
-                                                onClick={() => handleDeleteSubItem(item._id, sub._id)}
-                                                className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-700 rounded transition-colors cursor-pointer"
-                                                title="Delete sub-item"
-                                              >
-                                                <Trash2 size={13} />
-                                              </button>
+                                              {!isReadOnlyJob && (
+                                                <button
+                                                  type="button"
+                                                  onClick={() => handleDeleteSubItem(item._id, sub._id)}
+                                                  className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-700 rounded transition-colors cursor-pointer"
+                                                  title="Delete sub-item"
+                                                >
+                                                  <Trash2 size={13} />
+                                                </button>
+                                              )}
                                             </td>
                                           </tr>
                                         ))}
@@ -2184,6 +2298,7 @@ const FabricationJobDetailsPage = () => {
                                 )}
 
                                 {/* Inline Add Sub-Item Form */}
+                                {!isReadOnlyJob && (
                                 <div className="pt-2">
                                   <div className="text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1.5 flex items-center gap-1">
                                     <Plus size={12} className="text-indigo-600" />
@@ -2277,6 +2392,7 @@ const FabricationJobDetailsPage = () => {
                                     </div>
                                   </div>
                                 </div>
+                                )}
                               </div>
                             </td>
                           </tr>
@@ -2330,32 +2446,34 @@ const FabricationJobDetailsPage = () => {
             </div>
           </div>
 
-          <form onSubmit={handleApplyOverallDiscount} className="flex items-center gap-2">
-            <select
-              value={overallDiscount.type}
-              onChange={(e) => setOverallDiscount(prev => ({ ...prev, type: e.target.value }))}
-              className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold cursor-pointer"
-            >
-              <option value="fixed">Flat (₹)</option>
-              <option value="percentage">Percent (%)</option>
-            </select>
-            <input
-              type="number"
-              step="any"
-              min="0"
-              placeholder={overallDiscount.type === 'percentage' ? 'e.g. 10' : 'e.g. 5000'}
-              value={overallDiscount.value}
-              onChange={(e) => setOverallDiscount(prev => ({ ...prev, value: e.target.value }))}
-              className="w-28 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
-            />
-            <button
-              type="submit"
-              disabled={savingDiscount}
-              className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer disabled:opacity-50"
-            >
-              {savingDiscount ? 'Applying...' : 'Apply Discount'}
-            </button>
-          </form>
+          {!isReadOnlyJob && (
+            <form onSubmit={handleApplyOverallDiscount} className="flex items-center gap-2">
+              <select
+                value={overallDiscount.type}
+                onChange={(e) => setOverallDiscount(prev => ({ ...prev, type: e.target.value }))}
+                className="px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                <option value="fixed">Flat (₹)</option>
+                <option value="percentage">Percent (%)</option>
+              </select>
+              <input
+                type="number"
+                step="any"
+                min="0"
+                placeholder={overallDiscount.type === 'percentage' ? 'e.g. 10' : 'e.g. 5000'}
+                value={overallDiscount.value}
+                onChange={(e) => setOverallDiscount(prev => ({ ...prev, value: e.target.value }))}
+                className="w-28 px-2.5 py-1.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-semibold text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-rose-500"
+              />
+              <button
+                type="submit"
+                disabled={savingDiscount}
+                className="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white rounded-xl text-xs font-bold shadow-xs cursor-pointer disabled:opacity-50"
+              >
+                {savingDiscount ? 'Applying...' : 'Apply Discount'}
+              </button>
+            </form>
+          )}
         </div>
       </section>
 
@@ -2425,6 +2543,7 @@ const FabricationJobDetailsPage = () => {
         </div>
 
         {/* INLINE QUICK-ADD FORM FOR PURCHASES & EXPENSES */}
+        {!isReadOnlyJob && (
         <form onSubmit={handleSaveExpense} className="p-4 bg-slate-50/80 dark:bg-slate-800/50 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 space-y-3">
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-bold text-slate-700 dark:text-slate-300">
             <div className="flex items-center gap-2">
@@ -2874,6 +2993,7 @@ const FabricationJobDetailsPage = () => {
             </>
           )}
         </form>
+        )}
 
         {/* Filter Pills, Hide/Show Qty & Unit Toggle, & Download PDF Button */}
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
@@ -3182,7 +3302,7 @@ const FabricationJobDetailsPage = () => {
                               {/* 8. Action (SETTLE BUTTON, LOGS, EDIT, DELETE) */}
                               <td className="py-3 px-4 text-center whitespace-nowrap">
                                 <div className="flex items-center justify-center gap-1.5">
-                                  {due > 0 ? (
+                                  {!isReadOnlyJob && (due > 0 ? (
                                     <button
                                       type="button"
                                       onClick={() => handleOpenSettleCredit(entry)}
@@ -3197,7 +3317,7 @@ const FabricationJobDetailsPage = () => {
                                       <Check size={12} className="text-emerald-500" />
                                       <span>Settled</span>
                                     </span>
-                                  )}
+                                  ))}
                                   <button
                                     onClick={() => handleOpenPurchaseLogs(entry)}
                                     className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer transition ml-1"
@@ -3205,20 +3325,24 @@ const FabricationJobDetailsPage = () => {
                                   >
                                     <Receipt size={14} />
                                   </button>
-                                  <button
-                                    onClick={() => openEditExpenseModal(entry)}
-                                    className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                    title="Edit Entry"
-                                  >
-                                    <Edit3 size={13} />
-                                  </button>
-                                  <button
-                                    onClick={() => promptDeleteExpense(entry)}
-                                    className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                    title="Delete Entry"
-                                  >
-                                    <Trash2 size={13} />
-                                  </button>
+                                  {!isReadOnlyJob && (
+                                    <>
+                                      <button
+                                        onClick={() => openEditExpenseModal(entry)}
+                                        className="p-1.5 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                        title="Edit Entry"
+                                      >
+                                        <Edit3 size={13} />
+                                      </button>
+                                      <button
+                                        onClick={() => promptDeleteExpense(entry)}
+                                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                        title="Delete Entry"
+                                      >
+                                        <Trash2 size={13} />
+                                      </button>
+                                    </>
+                                  )}
                                 </div>
                               </td>
                             </>
@@ -3293,7 +3417,7 @@ const FabricationJobDetailsPage = () => {
                         </td>
                         <td className="py-3 px-4 text-center whitespace-nowrap">
                           <div className="flex items-center justify-center gap-1.5">
-                            {entry.paymentMode === 'Credit/Pay Later' && !entry.creditSettlement?.isSettled && (
+                            {!isReadOnlyJob && entry.paymentMode === 'Credit/Pay Later' && !entry.creditSettlement?.isSettled && (
                               <button
                                 type="button"
                                 onClick={() => handleOpenSettleCredit(entry)}
@@ -3311,20 +3435,24 @@ const FabricationJobDetailsPage = () => {
                             >
                               <Receipt size={14} />
                             </button>
-                            <button
-                              onClick={() => openEditExpenseModal(entry)}
-                              className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                              title="Edit Entry"
-                            >
-                              <Edit3 size={14} />
-                            </button>
-                            <button
-                              onClick={() => promptDeleteExpense(entry)}
-                              className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                              title="Delete Entry"
-                            >
-                              <Trash2 size={14} />
-                            </button>
+                            {!isReadOnlyJob && (
+                              <>
+                                <button
+                                  onClick={() => openEditExpenseModal(entry)}
+                                  className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                  title="Edit Entry"
+                                >
+                                  <Edit3 size={14} />
+                                </button>
+                                <button
+                                  onClick={() => promptDeleteExpense(entry)}
+                                  className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                  title="Delete Entry"
+                                >
+                                  <Trash2 size={14} />
+                                </button>
+                              </>
+                            )}
                           </div>
                         </td>
                       </tr>
@@ -3462,7 +3590,7 @@ const FabricationJobDetailsPage = () => {
                               </td>
                               <td className="py-3 px-4 text-center whitespace-nowrap">
                                 <div className="flex items-center justify-center gap-1.5">
-                                  {(entry.paymentMode === 'Credit/Pay Later' || entry.isCreditPurchase) && due > 0 && (
+                                  {!isReadOnlyJob && (entry.paymentMode === 'Credit/Pay Later' || entry.isCreditPurchase) && due > 0 && (
                                     <button
                                       type="button"
                                       onClick={() => handleOpenSettleCredit(entry)}
@@ -3480,20 +3608,24 @@ const FabricationJobDetailsPage = () => {
                                   >
                                     <Receipt size={14} />
                                   </button>
-                                  <button
-                                    onClick={() => openEditExpenseModal(entry)}
-                                    className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                    title="Edit Entry"
-                                  >
-                                    <Edit3 size={14} />
-                                  </button>
-                                  <button
-                                    onClick={() => promptDeleteExpense(entry)}
-                                    className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                    title="Delete Entry"
-                                  >
-                                    <Trash2 size={14} />
-                                  </button>
+                                  {!isReadOnlyJob && (
+                                    <>
+                                      <button
+                                        onClick={() => openEditExpenseModal(entry)}
+                                        className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                        title="Edit Entry"
+                                      >
+                                        <Edit3 size={14} />
+                                      </button>
+                                      <button
+                                        onClick={() => promptDeleteExpense(entry)}
+                                        className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                        title="Delete Entry"
+                                      >
+                                        <Trash2 size={14} />
+                                      </button>
+                                    </>
+                                  )}
                                 </div>
                               </td>
                             </>
@@ -3623,15 +3755,17 @@ const FabricationJobDetailsPage = () => {
                 Unpaid Wage Credit: {formatCurrency(fin.totalWagePendingCredit)}
               </span>
             )}
-            <button
-              type="button"
-              onClick={() => setIsWageCreditModalOpen(true)}
-              className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 active:scale-95 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs transition cursor-pointer"
-              title="Non-cash wage cut/adjustment (for unpaid shifts, choose Credit/Pay Later in Payment Mode)"
-            >
-              <CreditCard size={14} />
-              <span>+ Wage Deduction</span>
-            </button>
+            {!isReadOnlyJob && (
+              <button
+                type="button"
+                onClick={() => setIsWageCreditModalOpen(true)}
+                className="px-3 py-1.5 bg-amber-500 hover:bg-amber-600 active:scale-95 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 shadow-xs transition cursor-pointer"
+                title="Non-cash wage cut/adjustment (for unpaid shifts, choose Credit/Pay Later in Payment Mode)"
+              >
+                <CreditCard size={14} />
+                <span>+ Wage Deduction</span>
+              </button>
+            )}
 
             <div className="text-right">
               <span className="text-[11px] font-bold uppercase text-slate-400 block">Total Wages Incurred</span>
@@ -3650,6 +3784,7 @@ const FabricationJobDetailsPage = () => {
         </div>
 
         {/* INLINE QUICK-ADD FORM FOR DAILY WAGES */}
+        {!isReadOnlyJob && (
         <form onSubmit={handleSaveWage} className="p-4 bg-slate-50/80 dark:bg-slate-800/50 rounded-2xl border border-slate-200/90 dark:border-slate-700/80 space-y-3">
           <div className="flex items-center justify-between text-xs font-bold text-slate-700 dark:text-slate-300">
             <span className="flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400">
@@ -3856,6 +3991,7 @@ const FabricationJobDetailsPage = () => {
             </div>
           )}
         </form>
+        )}
 
         {/* WAGES TABLE */}
         {wagesCount === 0 ? (
@@ -3985,7 +4121,7 @@ const FabricationJobDetailsPage = () => {
                           </td>
                           <td className="py-3 px-4 text-center whitespace-nowrap">
                             <div className="flex items-center justify-center gap-1.5">
-                              {isCredit && due > 0 && (
+                              {!isReadOnlyJob && isCredit && due > 0 && (
                                 <button
                                   type="button"
                                   onClick={() => handleOpenSettleWage(wage)}
@@ -4006,20 +4142,24 @@ const FabricationJobDetailsPage = () => {
                                   Logs
                                 </button>
                               )}
-                              <button
-                                onClick={() => openEditWageModal(wage)}
-                                className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                title="Edit Record"
-                              >
-                                <Edit3 size={14} />
-                              </button>
-                              <button
-                                onClick={() => promptDeleteWage(wage)}
-                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                                title="Delete Record"
-                              >
-                                <Trash2 size={14} />
-                              </button>
+                              {!isReadOnlyJob && (
+                                <>
+                                  <button
+                                    onClick={() => openEditWageModal(wage)}
+                                    className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                    title="Edit Record"
+                                  >
+                                    <Edit3 size={14} />
+                                  </button>
+                                  <button
+                                    onClick={() => promptDeleteWage(wage)}
+                                    className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                    title="Delete Record"
+                                  >
+                                    <Trash2 size={14} />
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -4068,14 +4208,16 @@ const FabricationJobDetailsPage = () => {
                         - {formatCurrency(credit.amount)}
                       </td>
                       <td colSpan={2} className="py-2 px-4 text-center">
-                        <button
-                          type="button"
-                          onClick={() => promptDeleteWageCredit(credit)}
-                          className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded transition cursor-pointer"
-                          title="Remove this Wage Deduction"
-                        >
-                          <Trash2 size={13} />
-                        </button>
+                        {!isReadOnlyJob && (
+                          <button
+                            type="button"
+                            onClick={() => promptDeleteWageCredit(credit)}
+                            className="p-1 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded transition cursor-pointer"
+                            title="Remove this Wage Deduction"
+                          >
+                            <Trash2 size={13} />
+                          </button>
+                        )}
                       </td>
                     </tr>
                   ))}
@@ -4130,6 +4272,7 @@ const FabricationJobDetailsPage = () => {
         </div>
 
         {/* INLINE QUICK-ADD FORM FOR CLIENT PAYMENTS */}
+        {!isReadOnlyJob && (
         <form onSubmit={handleSavePayment} className="p-4 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-2xl border border-emerald-200/80 dark:border-emerald-800/60 space-y-3">
           <div className="flex items-center justify-between text-xs font-bold text-emerald-800 dark:text-emerald-300">
             <span className="flex items-center gap-1.5">
@@ -4214,6 +4357,7 @@ const FabricationJobDetailsPage = () => {
             </div>
           </div>
         </form>
+        )}
 
         {/* PAYMENTS TABLE */}
         {paymentsCount === 0 ? (
@@ -4262,22 +4406,26 @@ const FabricationJobDetailsPage = () => {
                           >
                             <Receipt size={14} />
                           </button>
-                          <button
-                            type="button"
-                            onClick={() => openEditPaymentModal(pay)}
-                            className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                            title="Edit Payment"
-                          >
-                            <Edit3 size={14} />
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => promptDeletePayment(pay)}
-                            className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
-                            title="Delete Payment"
-                          >
-                            <Trash2 size={14} />
-                          </button>
+                          {!isReadOnlyJob && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditPaymentModal(pay)}
+                                className="p-1.5 text-slate-500 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                title="Edit Payment"
+                              >
+                                <Edit3 size={14} />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => promptDeletePayment(pay)}
+                                className="p-1.5 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-slate-800 rounded-lg cursor-pointer"
+                                title="Delete Payment"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            </>
+                          )}
                         </div>
                       </td>
                     </tr>
