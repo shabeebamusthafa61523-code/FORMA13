@@ -201,10 +201,12 @@ export const createClient = async (req, res) => {
     const sanitizedBody = sanitizeClientPayload(req.body);
 
     const clientDate = sanitizedBody.clientDate ? new Date(sanitizedBody.clientDate) : new Date();
+    const completedAt = sanitizedBody.amountStatus === 'Completed' ? new Date() : null;
 
     const newClient = new Client({
       clientDate,
       ...sanitizedBody,
+      completedAt,
       clientId,
       createdBy: userId,
       updatedBy: userId
@@ -256,6 +258,19 @@ export const updateClient = async (req, res) => {
 
     const userId = req.user?.id || req.user?._id || req.user?.userId;
     const sanitizedBody = sanitizeClientPayload(req.body);
+
+    const existingClient = await Client.findOne(clientQuery).select('amountStatus completedAt').lean();
+    if (!existingClient) {
+      return sendError(res, 'Client not found', 404);
+    }
+
+    if (sanitizedBody.amountStatus !== undefined) {
+      if (sanitizedBody.amountStatus === 'Completed') {
+        sanitizedBody.completedAt = existingClient.completedAt || new Date();
+      } else {
+        sanitizedBody.completedAt = null;
+      }
+    }
 
     const updatedClient = await Client.findOneAndUpdate(
       clientQuery,

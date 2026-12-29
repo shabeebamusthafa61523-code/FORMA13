@@ -146,6 +146,10 @@ const clientSchema = new mongoose.Schema({
     default: 'Beginning Stage',
     trim: true
   },
+  completedAt: {
+    type: Date,
+    default: null
+  },
   contractStart: {
     type: Date,
     default: null

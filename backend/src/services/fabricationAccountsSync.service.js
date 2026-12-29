@@ -1529,3 +1529,90 @@ export const allocatePurchaseAdvanceAndBalance = async ({
     paymentEntries
   };
 };
+
+let activeAutoLockPromise = null;
+let lastAutoLockRunAt = 0;
+
+/**
+ * Transitions completed & settled FabricationJobs (30+ days old) to Read-Only Archive
+ * without altering any financial figures.
+ */
+export const autoLockCompletedFabricationJobs = async ({ throttleMs = 0 } = {}) => {
+  const nowMs = Date.now();
+  if (throttleMs > 0 && lastAutoLockRunAt > 0 && (nowMs - lastAutoLockRunAt) < throttleMs) {
+    return { lockedCount: 0, skipped: true };
+  }
+  if (activeAutoLockPromise) {
+    return activeAutoLockPromise;
+  }
+
+  activeAutoLockPromise = (async () => {
+    try {
+      const THIRTY_DAYS_MS = 30 * 24 * 60 * 60 * 1000;
+      const cutoffMs = Date.now() - THIRTY_DAYS_MS;
+
+      const candidates = await FabricationJob.find({
+        jobId: { $nin: ['FAB-GLOBAL-CONFIG', 'FAB-CONFIG-MASTER'] },
+        isReadOnly: { $ne: true },
+        autoLockExempt: { $ne: true },
+        'financials.balanceDue': { $lt: 0.5 }
+      })
+        .select('_id status completedAt deliveryDate startDate createdAt financials client')
+        .populate('client', 'amountStatus completedAt updatedAt clientDate createdAt')
+        .lean();
+
+      const now = new Date();
+      const bulkOps = [];
+
+      for (const job of candidates) {
+        const isCompleted = job.status === 'Completed' || job.client?.amountStatus === 'Completed';
+        if (!isCompleted) continue;
+
+        const pendingPurchaseCredit = Number(job.financials?.totalPurchaseCredit || 0);
+        const pendingWageCredit = Number(job.financials?.totalWagePendingCredit || 0);
+        if (pendingPurchaseCredit > 0 || pendingWageCredit > 0) continue;
+
+        const effectiveCompletedDate = new Date(
+          job.completedAt ||
+          job.client?.completedAt ||
+          job.deliveryDate ||
+          job.client?.updatedAt ||
+          job.startDate ||
+          job.createdAt ||
+          now
+        );
+
+        if (Number.isNaN(effectiveCompletedDate.getTime()) || effectiveCompletedDate.getTime() > cutoffMs) {
+          continue;
+        }
+
+        bulkOps.push({
+          updateOne: {
+            filter: { _id: job._id, isReadOnly: { $ne: true } },
+            update: {
+              $set: {
+                isReadOnly: true,
+                readOnlyAt: now,
+                completedAt: effectiveCompletedDate
+              }
+            }
+          }
+        });
+      }
+
+      if (bulkOps.length > 0) {
+        await FabricationJob.bulkWrite(bulkOps, { ordered: false });
+      }
+
+      lastAutoLockRunAt = Date.now();
+      return { lockedCount: bulkOps.length, skipped: false };
+    } catch (err) {
+      console.error('autoLockCompletedFabricationJobs Error:', err.message);
+      return { lockedCount: 0, error: err.message };
+    } finally {
+      activeAutoLockPromise = null;
+    }
+  })();
+
+  return activeAutoLockPromise;
+};

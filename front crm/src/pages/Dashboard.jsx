@@ -203,7 +203,7 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
         const [
           taskRes, userRes, summaryRes, clientsRes,
           capRes, incRes, expRes, catRes, salRes, cbRes, fabRes,
-          totalReportRes, partnerShareRes, cbUpiRes, cbCashRes, liquidSettingRes
+          totalReportRes, partnerShareRes, liquidSettingRes
         ] = await Promise.all([
           fetchSafe(`${API_BASE}/tasks/all`),
           fetchSafe(`${API_BASE}/v1/users`),
@@ -214,12 +214,10 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
           fetchSafe(`${API_BASE}/v1/accounts/expenses`),
           fetchSafe(`${API_BASE}/v1/accounts/categories`),
           fetchSafe(`${API_BASE}/v1/accounts/salary-payments`),
-          fetchSafe(`${API_BASE}/v1/accounts/cash-book`),
-          fetchSafe(`${API_BASE}/v1/fabrication/jobs`),
+          fetchSafe(`${API_BASE}/v1/accounts/cash-book?includeBreakdown=true`),
+          fetchSafe(`${API_BASE}/v1/fabrication/jobs?summaryOnly=true&limit=10&skipSync=true`),
           fetchSafe(`${API_BASE}/v1/accounts/reports/total`),
           fetchSafe(`${API_BASE}/v1/accounts/partner-share`),
-          fetchSafe(`${API_BASE}/v1/accounts/cash-book?paymentMode=UPI_BANK`),
-          fetchSafe(`${API_BASE}/v1/accounts/cash-book?paymentMode=Cash`),
           fetchSafe(`${API_BASE}/v1/accounts/liquid-position-setting`)
         ]);
 
@@ -522,35 +520,18 @@ const Dashboard = ({ isEmbedded = false, mdData = null }) => {
         setEditingCashAmount(String(currentCashInHand));
         setEditingBankAmount(String(currentBankInHand));
 
-        let cashInflow = 0;
-        let cashCount = 0;
-
-        if (cbCashRes && cbCashRes.ok) {
-          const cashData = await cbCashRes.json().catch(() => null);
-          if (cashData && cashData.success && cashData.summary) {
-            cashInflow = cashData.summary.totalIncome || 0;
-            const cashIncomeList = (cashData.data || []).filter(d => d.entryType === 'INCOME');
-            cashCount = cashIncomeList.length;
-          }
-        }
+        const cashBreakdown = rawCashBook?.modeBreakdown?.cash;
+        const cashInflow = cashBreakdown?.summary?.totalIncome || 0;
+        const cashCount = cashBreakdown?.incomeCount || 0;
 
         const cashClosing = currentCashInHand;
         const cashFormatted = (cashClosing < 0 ? '-' : '') + formatINR(Math.abs(cashClosing));
 
         // 14. CASH IN BANK / UPI (AUTO-BALANCED TO RETAINED SURPLUS)
-        let upiBankInflow = 0;
-        let upiBankOutflow = 0;
-        let upiBankCount = 0;
-
-        if (cbUpiRes && cbUpiRes.ok) {
-          const upiData = await cbUpiRes.json().catch(() => null);
-          if (upiData && upiData.success && upiData.summary) {
-            const s = upiData.summary;
-            upiBankInflow = s.totalIncome || 0;
-            upiBankOutflow = s.totalExpense || 0;
-            upiBankCount = s.totalEntries || (Array.isArray(upiData.data) ? upiData.data.length : 0);
-          }
-        }
+        const upiSummary = rawCashBook?.modeBreakdown?.upiBank?.summary || {};
+        const upiBankInflow = upiSummary.totalIncome || 0;
+        const upiBankOutflow = upiSummary.totalExpense || 0;
+        const upiBankCount = upiSummary.totalEntries || 0;
 
         const upiBankClosing = currentBankInHand;
         const upiBankFormatted = (upiBankClosing < 0 ? '-' : '') + formatINR(Math.abs(upiBankClosing));

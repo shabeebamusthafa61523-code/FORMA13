@@ -14,7 +14,8 @@ import {
   deleteWageFromSalaryAndExpense,
   deleteEntireJobFinancials,
   syncEntireJob,
-  syncAllJobsToAccounts
+  syncAllJobsToAccounts,
+  autoLockCompletedFabricationJobs
 } from '../services/fabricationAccountsSync.service.js';
 import FabricationJob from '../models/fabricationJob.model.js';
 import User from '../models/user.model.js';
@@ -150,6 +151,7 @@ export const getFabricationJobs = async (req, res) => {
       search,
       status,
       amountStatus,
+      archiveFilter = 'all',
       startDate,
       endDate,
       page = 1,
@@ -165,7 +167,10 @@ export const getFabricationJobs = async (req, res) => {
 
     if (skipSync !== 'true' && !isSubLedgerReq) {
       try {
-        await syncAllConfirmedLeadsToClients();
+        await Promise.all([
+          syncAllConfirmedLeadsToClients(),
+          autoLockCompletedFabricationJobs({ throttleMs: 15 * 60 * 1000 })
+        ]);
       } catch (syncErr) {
         console.warn('Auto-sync confirmed leads to workspace warning:', syncErr.message);
       }
@@ -173,6 +178,12 @@ export const getFabricationJobs = async (req, res) => {
 
     const baseNonConfigQuery = { jobId: { $nin: ['FAB-GLOBAL-CONFIG', 'FAB-CONFIG-MASTER'] } };
     const query = { ...baseNonConfigQuery };
+
+    if (archiveFilter === 'active') {
+      query.isReadOnly = { $ne: true };
+    } else if (archiveFilter === 'readonly') {
+      query.isReadOnly = true;
+    }
 
     if (startDate || endDate) {
       query.startDate = {};
@@ -231,6 +242,7 @@ export const getFabricationJobs = async (req, res) => {
       {
         $project: {
           status: 1,
+          isReadOnly: 1,
           financials: 1,
           purchasesCount: {
             $size: {
@@ -306,6 +318,8 @@ export const getFabricationJobs = async (req, res) => {
         $group: {
           _id: null,
           totalJobs: { $sum: 1 },
+          activeJobsCount: { $sum: { $cond: [{ $ne: ['$isReadOnly', true] }, 1, 0] } },
+          archivedJobs: { $sum: { $cond: [{ $eq: ['$isReadOnly', true] }, 1, 0] } },
           activeJobs: { $sum: { $cond: [{ $eq: ['$status', 'Confirmed / In Progress'] }, 1, 0] } },
           completedJobs: { $sum: { $cond: [{ $eq: ['$status', 'Completed'] }, 1, 0] } },
           totalQuoted: { $sum: { $ifNull: ['$financials.totalQuotation', 0] } },
@@ -363,6 +377,8 @@ export const getFabricationJobs = async (req, res) => {
     const metrics = shouldFetchMetrics
       ? {
           totalJobs: aggRow.totalJobs || 0,
+          activeJobsCount: aggRow.activeJobsCount ?? (aggRow.totalJobs || 0),
+          archivedJobs: aggRow.archivedJobs || 0,
           activeJobs: aggRow.activeJobs || 0,
           completedJobs: aggRow.completedJobs || 0,
           totalQuoted: aggRow.totalQuoted || 0,
@@ -545,6 +561,26 @@ export const createFabricationJob = async (req, res) => {
   }
 };
 
+const findWritableJob = async (id, res) => {
+  const job = await FabricationJob.findById(id);
+  if (!job) {
+    res.status(404).json({
+      success: false,
+      message: 'Fabrication job not found'
+    });
+    return null;
+  }
+  if (job.isReadOnly) {
+    res.status(403).json({
+      success: false,
+      code: 'JOB_READ_ONLY',
+      message: 'This completed project is locked in Read-Only Archive (30+ days after completion). Unlock as Admin to make changes.'
+    });
+    return null;
+  }
+  return job;
+};
+
 // 4. Update core job details
 export const updateFabricationJob = async (req, res) => {
   try {
@@ -562,13 +598,8 @@ export const updateFabricationJob = async (req, res) => {
       notes
     } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) {
-      return res.status(404).json({
-        success: false,
-        message: 'Fabrication job not found'
-      });
-    }
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     if (jobTitle !== undefined) job.jobTitle = String(jobTitle || '').trim();
     if (client !== undefined) job.client = client || null;
@@ -576,7 +607,10 @@ export const updateFabricationJob = async (req, res) => {
     if (clientPhone !== undefined) job.clientPhone = clientPhone;
     if (clientEmail !== undefined) job.clientEmail = clientEmail;
     if (siteAddress !== undefined) job.siteAddress = siteAddress;
-    if (status !== undefined) job.status = status;
+    if (status !== undefined) {
+      job.status = status;
+      if (status !== 'Completed') job.completedAt = null;
+    }
     if (startDate !== undefined) job.startDate = startDate;
     if (deliveryDate !== undefined) job.deliveryDate = deliveryDate;
     if (notes !== undefined) job.notes = notes;
@@ -625,15 +659,12 @@ export const updateFabricationJob = async (req, res) => {
 export const deleteFabricationJob = async (req, res) => {
   try {
     const { id } = req.params;
-    const deleted = await FabricationJob.findByIdAndDelete(id);
-    if (!deleted) {
-      return res.status(404).json({
-        success: false,
-        message: 'Fabrication job not found'
-      });
-    }
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
-    try { await deleteEntireJobFinancials(deleted.jobId); } catch (e) { console.error("Sync error:", e); }
+    await FabricationJob.findByIdAndDelete(id);
+
+    try { await deleteEntireJobFinancials(job.jobId); } catch (e) { console.error("Sync error:", e); }
 
     return res.status(200).json({
       success: true,
@@ -644,6 +675,52 @@ export const deleteFabricationJob = async (req, res) => {
     return res.status(500).json({
       success: false,
       message: error.message || 'Failed to delete fabrication job'
+    });
+  }
+};
+
+// 5.1 Lock / Unlock a Fabrication job in Read-Only Archive (Admin only)
+export const toggleFabricationJobReadOnly = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const nextReadOnly = Boolean(req.body?.isReadOnly);
+
+    const job = await FabricationJob.findById(id);
+    if (!job) {
+      return res.status(404).json({
+        success: false,
+        message: 'Fabrication job not found'
+      });
+    }
+
+    const updated = await FabricationJob.findByIdAndUpdate(
+      id,
+      {
+        $set: {
+          isReadOnly: nextReadOnly,
+          readOnlyAt: nextReadOnly ? new Date() : null,
+          autoLockExempt: !nextReadOnly,
+          updatedBy: req.user?._id || undefined
+        }
+      },
+      { returnDocument: 'after' }
+    )
+      .populate('client', 'companyName clientName phone email address amountStatus status')
+      .populate('dailyWages.employee', 'name email designation phone')
+      .populate('wageCredits.employee', 'name email designation phone');
+
+    return res.status(200).json({
+      success: true,
+      message: nextReadOnly
+        ? 'Project moved to Read-Only Archive'
+        : 'Project unlocked for editing',
+      data: updated
+    });
+  } catch (error) {
+    console.error('Error toggling read-only lock:', error);
+    return res.status(500).json({
+      success: false,
+      message: error.message || 'Failed to update read-only lock'
     });
   }
 };
@@ -684,10 +761,8 @@ export const addQuotationItem = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Item description is required' });
     }
 
-    const job = await FabricationJob.findById(id);
-    if (!job) {
-      return res.status(404).json({ success: false, message: 'Fabrication job not found' });
-    }
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const qty = Number(quantity) || 1;
     const price = Number(unitPrice) || 0;
@@ -748,8 +823,8 @@ export const updateQuotationItem = async (req, res) => {
     const { id, itemId } = req.params;
     const { description, material, quantity, unit, unitPrice, discountType, discountValue, amount, notes, subItems } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const item = job.quotationItems.id(itemId);
     if (!item) return res.status(404).json({ success: false, message: 'Quotation item not found' });
@@ -804,10 +879,8 @@ export const updateQuotationDiscount = async (req, res) => {
     const { id } = req.params;
     const { type = 'fixed', value = 0 } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) {
-      return res.status(404).json({ success: false, message: 'Fabrication job not found' });
-    }
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     job.quotationDiscount = {
       type: type === 'percentage' ? 'percentage' : 'fixed',
@@ -833,8 +906,8 @@ export const updateQuotationDiscount = async (req, res) => {
 export const deleteQuotationItem = async (req, res) => {
   try {
     const { id, itemId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     job.quotationItems.pull(itemId);
     await job.save();
@@ -861,8 +934,8 @@ export const addQuotationSubItem = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Sub-item title is required' });
     }
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const item = job.quotationItems.id(itemId);
     if (!item) return res.status(404).json({ success: false, message: 'Quotation item not found' });
@@ -906,8 +979,8 @@ export const updateQuotationSubItem = async (req, res) => {
     const { id, itemId, subId } = req.params;
     const { title, quantity, unit, unitPrice, price, notes } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const item = job.quotationItems.id(itemId);
     if (!item) return res.status(404).json({ success: false, message: 'Quotation item not found' });
@@ -947,8 +1020,8 @@ export const updateQuotationSubItem = async (req, res) => {
 export const deleteQuotationSubItem = async (req, res) => {
   try {
     const { id, itemId, subId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const item = job.quotationItems.id(itemId);
     if (!item) return res.status(404).json({ success: false, message: 'Quotation item not found' });
@@ -1032,8 +1105,8 @@ export const addDailyWage = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Employee name is required' });
     }
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const calcWage = (totalWage !== undefined && totalWage !== null && totalWage !== '')
       ? Number(totalWage)
@@ -1130,8 +1203,8 @@ export const updateDailyWage = async (req, res) => {
       notes
     } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const wage = job.dailyWages.id(wageId);
     if (!wage) return res.status(404).json({ success: false, message: 'Daily wage record not found' });
@@ -1222,8 +1295,8 @@ export const updateDailyWage = async (req, res) => {
 export const deleteDailyWage = async (req, res) => {
   try {
     const { id, wageId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     job.dailyWages.pull(wageId);
     await job.save();
@@ -1245,8 +1318,8 @@ export const settleJobWageCredit = async (req, res) => {
     const { id, wageId } = req.params;
     const { amount, paymentMode = 'Cash', date, referenceNo = '', notes = '' } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const wage = job.dailyWages.id(wageId);
     if (!wage) return res.status(404).json({ success: false, message: 'Daily wage record not found' });
@@ -1304,8 +1377,8 @@ export const settleJobWageCredit = async (req, res) => {
 export const deleteWagePaymentLog = async (req, res) => {
   try {
     const { id, wageId, paymentId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const wage = job.dailyWages.id(wageId);
     if (!wage) return res.status(404).json({ success: false, message: 'Daily wage record not found' });
@@ -1343,8 +1416,8 @@ export const addWageCredit = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Valid credit amount is required' });
     }
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     job.wageCredits.push({
       date: date ? new Date(date) : new Date(),
@@ -1370,8 +1443,8 @@ export const addWageCredit = async (req, res) => {
 export const deleteWageCredit = async (req, res) => {
   try {
     const { id, creditId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     job.wageCredits.pull(creditId);
     await job.save();
@@ -1414,8 +1487,8 @@ export const addPurchaseExpense = async (req, res) => {
 
     let finalDescription = (itemDescription || '').trim();
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     // Auto-calculate amount if not explicitly provided: quantity * rate
     const calcAmount = (amount !== undefined && amount !== null && amount !== '')
@@ -1509,8 +1582,8 @@ export const updatePurchaseExpense = async (req, res) => {
       notes
     } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const entry = job.purchasesAndExpenses.id(expenseId);
     if (!entry) return res.status(404).json({ success: false, message: 'Expense entry not found' });
@@ -1601,8 +1674,8 @@ export const updatePurchaseExpense = async (req, res) => {
 export const deletePurchaseExpense = async (req, res) => {
   try {
     const { id, expenseId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const entryToDelete = job.purchasesAndExpenses.id(expenseId);
     let pendingSpCleanup = new Map();
@@ -1651,8 +1724,8 @@ export const addClientPayment = async (req, res) => {
       return res.status(400).json({ success: false, message: 'Payment amount is required' });
     }
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     job.clientPayments.push({
       date: date ? new Date(date) : new Date(),
@@ -1685,8 +1758,8 @@ export const updateClientPayment = async (req, res) => {
     const { id, paymentId } = req.params;
     const { date, amount, paymentMode, transactionReference, receivedBy, notes } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const payment = job.clientPayments.id(paymentId);
     if (!payment) return res.status(404).json({ success: false, message: 'Payment record not found' });
@@ -1718,8 +1791,8 @@ export const updateClientPayment = async (req, res) => {
 export const deleteClientPayment = async (req, res) => {
   try {
     const { id, paymentId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     job.clientPayments.pull(paymentId);
     await job.save();
@@ -1883,8 +1956,8 @@ export const updateJobTerms = async (req, res) => {
   try {
     const { id } = req.params;
     const { terms } = req.body;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
     job.terms = Array.isArray(terms) ? terms : [];
     job.updatedBy = req.user?._id || undefined;
     await job.save();
@@ -2373,8 +2446,8 @@ export const settleJobPurchaseCredit = async (req, res) => {
       notes = ''
     } = req.body;
 
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const item = job.purchasesAndExpenses.id(expenseId);
     if (!item) return res.status(404).json({ success: false, message: 'Purchase/expense record not found' });
@@ -2482,8 +2555,8 @@ export const settleJobPurchaseCredit = async (req, res) => {
 export const deletePurchasePaymentLog = async (req, res) => {
   try {
     const { id, expenseId, paymentId } = req.params;
-    const job = await FabricationJob.findById(id);
-    if (!job) return res.status(404).json({ success: false, message: 'Fabrication job not found' });
+    const job = await findWritableJob(id, res);
+    if (!job) return;
 
     const item = job.purchasesAndExpenses.id(expenseId);
     if (!item) return res.status(404).json({ success: false, message: 'Purchase record not found' });
