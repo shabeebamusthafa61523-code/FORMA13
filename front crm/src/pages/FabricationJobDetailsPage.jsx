@@ -40,6 +40,7 @@ import {
   getFabricationExpenseCategories
 } from '../services/fabricationService';
 import { useToast } from '../components/ToastProvider';
+import { AMOUNT_STATUS_CONFIG } from '../utils/clientStatusUtils';
 import ConfirmModal from '../components/ConfirmModal';
 import QuotationInvoiceModal from '../components/fabrication/QuotationInvoiceModal';
 import PurchaseExpenseInvoiceModal from '../components/fabrication/PurchaseExpenseInvoiceModal';
@@ -1640,7 +1641,15 @@ const FabricationJobDetailsPage = () => {
       </div>
 
       {/* 2. Client Identity Header */}
-      <div className="p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-6">
+      {(() => {
+        const clientAmountStatus = job.client?.amountStatus || '';
+        const clientStatusCfg = clientAmountStatus
+          ? (AMOUNT_STATUS_CONFIG[clientAmountStatus] || AMOUNT_STATUS_CONFIG['Beginning Stage'])
+          : null;
+        return (
+          <div className={`p-6 rounded-3xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col md:flex-row items-start md:items-center justify-between gap-6 ${
+            clientStatusCfg ? `border-l-4 ${clientStatusCfg.rowBg}` : ''
+          }`}>
         <div className="flex items-center gap-4">
           <div className="w-16 h-16 rounded-2xl bg-indigo-600 text-white font-black text-2xl flex items-center justify-center shadow-md shadow-indigo-600/20 shrink-0">
             {job.clientName?.[0]?.toUpperCase() || 'C'}
@@ -1657,6 +1666,12 @@ const FabricationJobDetailsPage = () => {
               <span className="text-xs px-2.5 py-0.5 bg-emerald-50 text-emerald-700 dark:bg-emerald-950/40 dark:text-emerald-300 rounded-lg font-bold border border-emerald-200 dark:border-emerald-800">
                 {job.status}
               </span>
+              {clientStatusCfg && (
+                <span className={`inline-flex items-center gap-1.5 text-xs px-2.5 py-0.5 rounded-full font-bold border ${clientStatusCfg.badge}`}>
+                  <span className={`w-1.5 h-1.5 rounded-full ${clientStatusCfg.dot}`} />
+                  {clientAmountStatus}
+                </span>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-slate-500 dark:text-slate-400 font-semibold mt-2">
@@ -1703,6 +1718,8 @@ const FabricationJobDetailsPage = () => {
           </div>
         </div>
       </div>
+        );
+      })()}
 
       {/* 3. Sticky Quick Jump Anchor Navigation Bar */}
       <div className="sticky top-2 z-30 p-2.5 rounded-2xl bg-white/90 dark:bg-slate-900/90 backdrop-blur-md border border-slate-200/80 dark:border-slate-800/80 shadow-md flex items-center justify-between gap-2 overflow-x-auto">

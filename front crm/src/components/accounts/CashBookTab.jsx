@@ -331,7 +331,7 @@ const CashBookTab = () => {
 
     const worksheet = XLSX.utils.json_to_sheet(exportData);
     const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, 'Cash Book Income Expense Purchase');
+    XLSX.utils.book_append_sheet(workbook, worksheet, 'Cash Book Ledger');
 
     worksheet['!cols'] = [
       { wch: 6 },

@@ -1185,7 +1185,7 @@ const ExpenseReportsTab = () => {
               </h3>
               <p className="text-xs text-slate-400">Monthly financial overview of revenues, expenses & net operating profit.</p>
             </div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <select
                 value={monthlyMonth}
                 onChange={(e) => setMonthlyMonth(e.target.value)}
@@ -1204,6 +1204,22 @@ const ExpenseReportsTab = () => {
                   <option key={y} value={y}>{y}</option>
                 ))}
               </select>
+              <ExcelExportButton
+                data={(monthCombinedList || []).map(t => ({
+                  'Date': t.date ? new Date(t.date).toLocaleDateString('en-CA') : `${monthlyYear}-${String(monthlyMonth).padStart(2, '0')}`,
+                  'Flow Type': t.flowType || '',
+                  'Title / Description': t.title || '',
+                  'Category / Dept': t.category || '',
+                  'Payee / Recipient / Client': t.payee || '',
+                  'Payment Mode': t.paymentMode || '',
+                  'Inflow (₹)': (t.flowType === 'INCOME' || t.flowType === 'CAPITAL') ? Number(t.amount || 0) : 0,
+                  'Outflow (₹)': (t.flowType !== 'INCOME' && t.flowType !== 'CAPITAL') ? Number(t.amount || 0) : 0,
+                  'Amount (₹)': Number(t.amount || 0)
+                }))}
+                fileName={`Monthly_PnL_${monthlyYear}_${String(monthlyMonth).padStart(2, '0')}`}
+                sheetName="MonthlyPnL"
+                title="Export Excel"
+              />
             </div>
           </div>
 
