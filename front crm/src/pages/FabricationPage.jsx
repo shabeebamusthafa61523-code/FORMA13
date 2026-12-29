@@ -18,6 +18,7 @@ import { useToast } from '../components/ToastProvider';
 import ConfirmModal from '../components/ConfirmModal';
 import Pagination from '../components/Pagination';
 import ExcelExportButton from '../components/ExcelExportButton';
+import { AMOUNT_STATUSES, AMOUNT_STATUS_CONFIG } from '../utils/clientStatusUtils';
 
 const statusColors = {
   'Quotation Stage': 'bg-amber-100 text-amber-800 border-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800',
@@ -78,6 +79,7 @@ const FabricationPage = () => {
   const [search, setSearch] = useState('');
   const [debouncedSearch, setDebouncedSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('All');
+  const [amountStatusFilter, setAmountStatusFilter] = useState('All');
 
   // Full datasets for sub-tabs (lazy-loaded after Page 1, invalidated on changes)
   const [allJobsData, setAllJobsData] = useState([]);
@@ -142,6 +144,7 @@ const FabricationPage = () => {
       const res = await getFabricationJobs({
         search: debouncedSearch,
         status: statusFilter,
+        amountStatus: amountStatusFilter !== 'All' ? amountStatusFilter : undefined,
         page: currentPage,
         limit: itemsPerPage,
         summaryOnly: true
@@ -165,7 +168,7 @@ const FabricationPage = () => {
     } finally {
       setLoading(false);
     }
-  }, [debouncedSearch, statusFilter, currentPage, itemsPerPage, showToast]);
+  }, [debouncedSearch, statusFilter, amountStatusFilter, currentPage, itemsPerPage, showToast]);
 
   // 2. Lazy-load Sub-Tabs Data (Purchases, Wages, Site Expenses, Payments) only when needed
   const fetchAllJobsData = useCallback(async () => {
@@ -756,6 +759,20 @@ const FabricationPage = () => {
                   {status}
                 </button>
               ))}
+              <select
+                value={amountStatusFilter}
+                onChange={(e) => {
+                  setAmountStatusFilter(e.target.value);
+                  setCurrentPage(1);
+                }}
+                aria-label="Filter by Client Status"
+                className="px-3 py-1.5 rounded-xl text-xs font-semibold bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 border border-slate-200 dark:border-slate-700 outline-none cursor-pointer"
+              >
+                <option value="All">All Client Statuses</option>
+                {AMOUNT_STATUSES.map((st) => (
+                  <option key={st} value={st}>{st}</option>
+                ))}
+              </select>
             </div>
           </div>
 
@@ -805,11 +822,19 @@ const FabricationPage = () => {
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
                     {jobs.map((job) => {
                       const fin = job.financials || {};
+                      const clientAmountStatus = job.client?.amountStatus || job.clientAmountStatus || '';
+                      const clientStatusCfg = clientAmountStatus
+                        ? (AMOUNT_STATUS_CONFIG[clientAmountStatus] || AMOUNT_STATUS_CONFIG['Beginning Stage'])
+                        : null;
                       return (
                         <tr
                           key={job._id}
                           onClick={() => navigate(`/fabrication/${job._id}`)}
-                          className="hover:bg-indigo-50/40 dark:hover:bg-slate-800/60 transition-colors cursor-pointer group"
+                          className={`transition-colors cursor-pointer group ${
+                            clientStatusCfg
+                              ? `border-l-4 ${clientStatusCfg.rowBg}`
+                              : 'hover:bg-indigo-50/40 dark:hover:bg-slate-800/60'
+                          }`}
                         >
                           {/* Start Date */}
                           <td className="py-4 px-4 whitespace-nowrap text-xs font-semibold text-slate-600 dark:text-slate-300 font-mono">
@@ -819,13 +844,22 @@ const FabricationPage = () => {
                           {/* Job & Client */}
                           <td className="py-4 px-4">
                             <div className="flex flex-col gap-0.5">
-                              <div className="flex items-center gap-2">
+                              <div className="flex items-center gap-2 flex-wrap">
                                 <span className="font-mono text-xs px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 rounded font-bold border border-slate-200 dark:border-slate-700">
                                   {job.jobId}
                                 </span>
                                 <span className="font-bold text-slate-900 dark:text-white group-hover:text-indigo-600 transition-colors">
                                   {job.clientName}
                                 </span>
+                                {clientStatusCfg && (
+                                  <span
+                                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full text-[10px] font-bold border ${clientStatusCfg.badge}`}
+                                    title={`Client status in Clients: ${clientAmountStatus}`}
+                                  >
+                                    <span className={`w-1.5 h-1.5 rounded-full ${clientStatusCfg.dot}`} />
+                                    {clientAmountStatus}
+                                  </span>
+                                )}
                               </div>
                               {job.clientPhone && (
                                 <div className="text-xs text-slate-500 font-medium mt-0.5">

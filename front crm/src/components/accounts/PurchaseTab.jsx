@@ -297,6 +297,21 @@ const PurchaseTab = () => {
     fetchVendorsList();
   };
 
+  // Calculate remaining unpaid credit due (only remaining unpaid portion is excluded from outflow)
+  const getRemainingCreditDue = (p) => {
+    const isPending = isPendingCredit(p);
+    if (!isPending) return 0;
+    const total = Number(p.amount || p.totalAmount) || 0;
+    if (typeof p.creditSettledAmount === 'number') {
+      return Math.max(0, Math.round((total - p.creditSettledAmount) * 100) / 100);
+    }
+    if (Array.isArray(p.creditPayments) && p.creditPayments.length > 0) {
+      const paidLogs = p.creditPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0);
+      return Math.max(0, Math.round((total - paidLogs) * 100) / 100);
+    }
+    return total;
+  };
+
   // Filtered purchases
   const filteredPurchases = purchases.filter(p => {
     const matchesSearch = 
@@ -316,19 +331,6 @@ const PurchaseTab = () => {
   });
 
   // Calculate Metrics (Only remaining unpaid credit portion is excluded from total purchase outflow)
-  const getRemainingCreditDue = (p) => {
-    const isPending = isPendingCredit(p);
-    if (!isPending) return 0;
-    const total = Number(p.amount || p.totalAmount) || 0;
-    if (typeof p.creditSettledAmount === 'number') {
-      return Math.max(0, Math.round((total - p.creditSettledAmount) * 100) / 100);
-    }
-    if (Array.isArray(p.creditPayments) && p.creditPayments.length > 0) {
-      const paidLogs = p.creditPayments.reduce((s, cp) => s + (Number(cp.amount) || 0), 0);
-      return Math.max(0, Math.round((total - paidLogs) * 100) / 100);
-    }
-    return total;
-  };
   const totalGrossPurchase = purchases.reduce((sum, p) => sum + (Number(p.amount || p.totalAmount) || 0), 0);
   const totalPendingPurchase = purchases.reduce((sum, p) => sum + getRemainingCreditDue(p), 0);
   const totalPurchaseOutflow = Math.max(0, totalGrossPurchase - totalPendingPurchase);

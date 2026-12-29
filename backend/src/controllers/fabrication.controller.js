@@ -149,6 +149,7 @@ export const getFabricationJobs = async (req, res) => {
     const {
       search,
       status,
+      amountStatus,
       startDate,
       endDate,
       page = 1,
@@ -194,6 +195,19 @@ export const getFabricationJobs = async (req, res) => {
       ];
     }
 
+    if (amountStatus && amountStatus !== 'All') {
+      const matchingClients = await Client.find({ amountStatus }).select('_id').lean();
+      const clientIds = matchingClients.map((c) => c._id);
+      const clientFilter = { client: { $in: clientIds } };
+      if (query.$or) {
+        const searchOr = query.$or;
+        delete query.$or;
+        query.$and = [{ $or: searchOr }, clientFilter];
+      } else {
+        Object.assign(query, clientFilter);
+      }
+    }
+
     const parsedPage = Math.max(1, parseInt(page, 10) || 1);
     const parsedLimit = Math.max(1, parseInt(limit, 10) || 50);
     const skip = (parsedPage - 1) * parsedLimit;
@@ -201,12 +215,13 @@ export const getFabricationJobs = async (req, res) => {
     let jobsQuery = FabricationJob.find(query)
       .sort({ startDate: -1, createdAt: -1 })
       .skip(skip)
-      .limit(parsedLimit);
+      .limit(parsedLimit)
+      .populate('client', 'clientName companyName phone amountStatus status');
 
     if (isSummaryReq) {
       jobsQuery = jobsQuery.select('-quotationItems -dailyWages -wageCredits -purchasesAndExpenses -clientPayments -terms');
     } else if (isSubLedgerReq) {
-      jobsQuery = jobsQuery.select('_id jobId jobTitle clientName clientPhone status startDate purchasesAndExpenses dailyWages clientPayments financials');
+      jobsQuery = jobsQuery.select('_id jobId jobTitle client clientName clientPhone status startDate purchasesAndExpenses dailyWages clientPayments financials');
     }
 
     const shouldFetchMetrics = skipMetrics !== 'true' && !isSubLedgerReq;
@@ -312,11 +327,37 @@ export const getFabricationJobs = async (req, res) => {
       }
     ];
 
-    const [jobs, totalCount, aggResult] = await Promise.all([
+    const [rawJobs, totalCount, aggResult] = await Promise.all([
       jobsQuery.lean(),
       FabricationJob.countDocuments(query),
       shouldFetchMetrics ? FabricationJob.aggregate(metricsPipeline) : Promise.resolve([])
     ]);
+
+    // Fallback: resolve client amountStatus by phone/name only if any returned job lacks a populated client ref
+    const unlinkedJobs = rawJobs.filter((j) => !j.client || !j.client.amountStatus);
+    let fallbackClients = [];
+    if (unlinkedJobs.length > 0) {
+      fallbackClients = await Client.find({})
+        .select('_id clientName companyName phone amountStatus status')
+        .lean();
+    }
+
+    const jobs = rawJobs.map((j) => {
+      if (j.client?.amountStatus) {
+        return { ...j, clientAmountStatus: j.client.amountStatus };
+      }
+      const cleanPhone = String(j.clientPhone || '').replace(/\D/g, '').slice(-10);
+      const cleanName = String(j.clientName || '').trim().toLowerCase();
+      const matched = fallbackClients.find((c) => {
+        const cp = String(c.phone || '').replace(/\D/g, '').slice(-10);
+        const cn = String(c.clientName || c.companyName || '').trim().toLowerCase();
+        return (cleanPhone && cp && cp === cleanPhone) || (cleanName && cn && cn === cleanName);
+      });
+      return {
+        ...j,
+        clientAmountStatus: matched?.amountStatus || null
+      };
+    });
 
     const aggRow = aggResult[0] || {};
     const metrics = shouldFetchMetrics
@@ -368,7 +409,7 @@ export const getFabricationJobById = async (req, res) => {
   try {
     const { id } = req.params;
     const job = await FabricationJob.findById(id)
-      .populate('client', 'companyName clientName phone email address')
+      .populate('client', 'companyName clientName phone email address amountStatus status')
       .populate('dailyWages.employee', 'name email designation phone')
       .populate('wageCredits.employee', 'name email designation phone');
 
@@ -409,7 +450,7 @@ export const getOrCreateClientJob = async (req, res) => {
     }
 
     let job = await FabricationJob.findOne({ $or: queryOr })
-      .populate('client', 'companyName clientName phone email address')
+      .populate('client', 'companyName clientName phone email address amountStatus status')
       .populate('dailyWages.employee', 'name email designation phone')
       .populate('wageCredits.employee', 'name email designation phone');
 
